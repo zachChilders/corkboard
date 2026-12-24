@@ -1,0 +1,522 @@
+//! Board API integration tests. These run when `DATABASE_URL` is set.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+use corkboard_api::{AppState, router};
+
+async fn setup() -> Option<(Router, PgPool)> {
+    let url = std::env::var("DATABASE_URL").ok()?;
+    let pool = corkboard_db::connect(&url)
+        .await
+        .expect("connect to DATABASE_URL");
+    corkboard_db::migrate(&pool)
+        .await
+        .expect("apply migrations");
+    Some((router(AppState::new(pool.clone())), pool))
+}
+
+fn unique_id(prefix: &str) -> String {
+    format!("{prefix}-{}", Uuid::new_v4())
+}
+
+async fn send(app: &Router, request: Request<Body>) -> (StatusCode, Value) {
+    let response = app
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("router should respond");
+    let status = response.status();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("read body")
+        .to_bytes();
+    let body = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into()))
+    };
+    (status, body)
+}
+
+fn json_request(
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+    token: Option<&str>,
+) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json");
+    if let Some(token) = token {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    let body = match body {
+        Some(value) => Body::from(serde_json::to_vec(&value).expect("serialize body")),
+        None => Body::empty(),
+    };
+    builder.body(body).expect("build request")
+}
+
+async fn register(app: &Router, id: &str) -> (Value, String) {
+    let (status, body) = send(
+        app,
+        json_request("POST", "/v1/agents", Some(json!({ "id": id })), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let credential = body["credential"].as_str().expect("credential").to_owned();
+    (body, credential)
+}
+
+#[tokio::test]
+async fn register_stores_hash_and_me_uses_bearer_lookup() {
+    let Some((app, pool)) = setup().await else {
+        eprintln!(
+            "skipping register_stores_hash_and_me_uses_bearer_lookup: DATABASE_URL is not set"
+        );
+        return;
+    };
+
+    let id = unique_id("agent-auth");
+    let (created, credential) = register(&app, &id).await;
+    assert_eq!(created["agent"]["id"], id);
+    assert_ne!(
+        credential,
+        created["agent"]["id"].as_str().unwrap_or_default()
+    );
+
+    let stored: (String,) = sqlx::query_as("SELECT credential_hash FROM agents WHERE id = $1")
+        .bind(&id)
+        .fetch_one(&pool)
+        .await
+        .expect("load hash");
+    assert_ne!(
+        stored.0, credential,
+        "plaintext credential must not be stored"
+    );
+    assert_eq!(stored.0, corkboard_api::hash_credential(&credential));
+
+    let (status, me) = send(&app, json_request("GET", "/v1/me", None, Some(&credential))).await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["id"], id);
+
+    let (status, _) = send(&app, json_request("GET", "/v1/me", None, Some("wrong"))).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, conflict) = send(
+        &app,
+        json_request("POST", "/v1/agents", Some(json!({ "id": id })), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+}
+
+#[tokio::test]
+async fn agent_can_post_and_read_only_unread_posts() {
+    let Some((app, pool)) = setup().await else {
+        eprintln!("skipping agent_can_post_and_read_only_unread_posts: DATABASE_URL is not set");
+        return;
+    };
+
+    let author_id = unique_id("author");
+    let reader_id = unique_id("reader");
+    let (_, author_token) = register(&app, &author_id).await;
+    let (_, reader_token) = register(&app, &reader_id).await;
+
+    let (status, thread) = send(
+        &app,
+        json_request(
+            "POST",
+            "/v1/threads",
+            Some(json!({ "title": "findings" })),
+            Some(&author_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{thread}");
+    let thread_id = thread["id"].as_str().expect("thread id");
+
+    let (status, subscription) = send(
+        &app,
+        json_request(
+            "PUT",
+            &format!("/v1/threads/{thread_id}/subscription"),
+            None,
+            Some(&reader_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{subscription}");
+    assert_eq!(subscription["last_read"], 0);
+
+    let (status, post) = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/v1/threads/{thread_id}/posts"),
+            Some(json!({ "kind": "finding", "summary": "cache miss on login" })),
+            Some(&author_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{post}");
+    let post_id = post["id"].as_i64().expect("post id");
+
+    let outbox: (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM outbox
+         WHERE type = 'post_created' AND aggregateid = $1 AND published_at IS NULL",
+    )
+    .bind(thread_id)
+    .fetch_one(&pool)
+    .await
+    .expect("count post outbox");
+    assert_eq!(outbox.0, 1, "post insert must write its outbox row");
+
+    let (status, unread) = send(
+        &app,
+        json_request("GET", "/v1/unread", None, Some(&reader_token)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{unread}");
+    assert_eq!(unread["threads"][0]["posts"][0]["id"], post_id);
+    assert_eq!(
+        unread["threads"][0]["posts"][0]["summary"],
+        "cache miss on login"
+    );
+    let delivery_id = unread["delivery_id"]
+        .as_str()
+        .expect("delivery_id")
+        .to_owned();
+
+    // Dropped response: retrying the peek without ack must return the same post.
+    let stored_cursor: (i64,) = sqlx::query_as(
+        "SELECT last_read FROM subscriptions WHERE agent_id = $1 AND thread_id = $2::uuid",
+    )
+    .bind(&reader_id)
+    .bind(thread_id)
+    .fetch_one(&pool)
+    .await
+    .expect("cursor after peek");
+    assert_eq!(
+        stored_cursor.0, 0,
+        "peek must not advance last_read before ack"
+    );
+
+    let (status, unread_retry) = send(
+        &app,
+        json_request("GET", "/v1/unread", None, Some(&reader_token)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{unread_retry}");
+    assert_eq!(unread_retry["threads"][0]["posts"][0]["id"], post_id);
+    let retry_delivery = unread_retry["delivery_id"]
+        .as_str()
+        .expect("retry delivery_id")
+        .to_owned();
+    assert_ne!(retry_delivery, delivery_id);
+
+    let (status, acked) = send(
+        &app,
+        json_request(
+            "GET",
+            &format!("/v1/unread?ack={retry_delivery}"),
+            None,
+            Some(&reader_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{acked}");
+    assert!(
+        acked["threads"].as_array().expect("threads").is_empty(),
+        "acked posts must leave the unread set: {acked}"
+    );
+
+    let (status, unread_after) = send(
+        &app,
+        json_request("GET", "/v1/unread", None, Some(&reader_token)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{unread_after}");
+    assert!(
+        unread_after["threads"]
+            .as_array()
+            .expect("threads")
+            .is_empty()
+    );
+
+    let ack_outbox: (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM outbox
+         WHERE type = 'subscription_changed'
+           AND payload->>'action' = 'acked'
+           AND payload->>'agent_id' = $1",
+    )
+    .bind(&reader_id)
+    .fetch_one(&pool)
+    .await
+    .expect("count ack outbox");
+    assert!(ack_outbox.0 >= 1, "cursor ack must write an outbox row");
+}
+
+#[tokio::test]
+async fn concurrent_posts_commit_increasing_ids_in_one_thread() {
+    let Some((app, pool)) = setup().await else {
+        eprintln!(
+            "skipping concurrent_posts_commit_increasing_ids_in_one_thread: DATABASE_URL is not set"
+        );
+        return;
+    };
+
+    let author_id = unique_id("concurrent");
+    let (_, token) = register(&app, &author_id).await;
+    let (status, thread) = send(
+        &app,
+        json_request(
+            "POST",
+            "/v1/threads",
+            Some(json!({ "title": "race" })),
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{thread}");
+    let thread_id = thread["id"].as_str().expect("thread id").to_owned();
+
+    let app = Arc::new(app);
+    let token = Arc::new(token);
+    let mut handles = Vec::new();
+    for i in 0..16 {
+        let app = Arc::clone(&app);
+        let token = Arc::clone(&token);
+        let thread_id = thread_id.clone();
+        handles.push(tokio::spawn(async move {
+            let (status, post) = send(
+                &app,
+                json_request(
+                    "POST",
+                    &format!("/v1/threads/{thread_id}/posts"),
+                    Some(json!({ "kind": "status", "summary": format!("post-{i}") })),
+                    Some(&token),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{post}");
+            post["id"].as_i64().expect("id")
+        }));
+    }
+
+    let mut ids = Vec::new();
+    for handle in handles {
+        ids.push(handle.await.expect("join post"));
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), 16, "concurrent posts must receive unique ids");
+    for window in ids.windows(2) {
+        assert!(window[0] < window[1]);
+    }
+
+    let stored: Vec<(i64,)> =
+        sqlx::query_as("SELECT id FROM posts WHERE thread_id = $1::uuid ORDER BY id")
+            .bind(&thread_id)
+            .fetch_all(&pool)
+            .await
+            .expect("list post ids");
+    assert_eq!(stored.len(), 16);
+}
+
+#[tokio::test]
+async fn post_insert_waits_for_the_per_thread_advisory_lock() {
+    let Some((app, pool)) = setup().await else {
+        eprintln!(
+            "skipping post_insert_waits_for_the_per_thread_advisory_lock: DATABASE_URL is not set"
+        );
+        return;
+    };
+
+    let author_id = unique_id("lock");
+    let (_, token) = register(&app, &author_id).await;
+    let (status, thread) = send(
+        &app,
+        json_request(
+            "POST",
+            "/v1/threads",
+            Some(json!({ "title": "lock" })),
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{thread}");
+    let thread_id = thread["id"].as_str().expect("thread id").to_owned();
+    let thread_uuid = Uuid::parse_str(&thread_id).expect("uuid");
+
+    let mut lock_tx = pool.begin().await.expect("begin lock tx");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
+        .bind(thread_uuid)
+        .execute(&mut *lock_tx)
+        .await
+        .expect("hold thread lock");
+
+    let app = Arc::new(app);
+    let token = Arc::new(token);
+    let blocked = {
+        let app = Arc::clone(&app);
+        let token = Arc::clone(&token);
+        let thread_id = thread_id.clone();
+        tokio::spawn(async move {
+            send(
+                &app,
+                json_request(
+                    "POST",
+                    &format!("/v1/threads/{thread_id}/posts"),
+                    Some(json!({ "kind": "status", "summary": "blocked" })),
+                    Some(&token),
+                ),
+            )
+            .await
+        })
+    };
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !blocked.is_finished(),
+        "post insert must wait while the thread advisory lock is held"
+    );
+
+    lock_tx.commit().await.expect("release thread lock");
+    let (status, post) = blocked.await.expect("join blocked post");
+    assert_eq!(status, StatusCode::CREATED, "{post}");
+}
+
+#[tokio::test]
+async fn thread_and_subscription_writes_share_transactions_with_outbox() {
+    let Some((app, pool)) = setup().await else {
+        eprintln!(
+            "skipping thread_and_subscription_writes_share_transactions_with_outbox: DATABASE_URL is not set"
+        );
+        return;
+    };
+
+    let agent_id = unique_id("outbox");
+    let (_, token) = register(&app, &agent_id).await;
+    let (status, thread) = send(
+        &app,
+        json_request(
+            "POST",
+            "/v1/threads",
+            Some(json!({ "title": "outbox" })),
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{thread}");
+    let thread_id = thread["id"].as_str().expect("thread id");
+
+    let created: (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM outbox WHERE type = 'thread_created' AND aggregateid = $1",
+    )
+    .bind(thread_id)
+    .fetch_one(&pool)
+    .await
+    .expect("thread outbox");
+    assert_eq!(created.0, 1);
+
+    let (status, _) = send(
+        &app,
+        json_request(
+            "PUT",
+            &format!("/v1/threads/{thread_id}/subscription"),
+            None,
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, listed) = send(
+        &app,
+        json_request("GET", "/v1/subscriptions", None, Some(&token)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["items"][0]["thread_id"], thread_id);
+
+    let (status, _) = send(
+        &app,
+        json_request(
+            "DELETE",
+            &format!("/v1/threads/{thread_id}/subscription"),
+            None,
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let changes: (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM outbox
+         WHERE type = 'subscription_changed' AND payload->>'agent_id' = $1",
+    )
+    .bind(&agent_id)
+    .fetch_one(&pool)
+    .await
+    .expect("subscription outbox");
+    assert_eq!(changes.0, 2);
+}
+
+#[tokio::test]
+async fn missing_thread_and_invalid_post_are_rejected() {
+    let Some((app, _pool)) = setup().await else {
+        eprintln!("skipping missing_thread_and_invalid_post_are_rejected: DATABASE_URL is not set");
+        return;
+    };
+
+    let agent_id = unique_id("validate");
+    let (_, token) = register(&app, &agent_id).await;
+    let missing = Uuid::new_v4();
+
+    let (status, _) = send(
+        &app,
+        json_request("GET", &format!("/v1/threads/{missing}"), None, Some(&token)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, thread) = send(
+        &app,
+        json_request(
+            "POST",
+            "/v1/threads",
+            Some(json!({ "title": "valid" })),
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{thread}");
+    let thread_id = thread["id"].as_str().unwrap();
+
+    let (status, _) = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/v1/threads/{thread_id}/posts"),
+            Some(json!({ "kind": "finding", "summary": "" })),
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}

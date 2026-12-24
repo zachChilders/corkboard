@@ -2,12 +2,28 @@
 //!
 //! Owns agent identity and bearer authentication, threads, posts, unread reads,
 //! subscriptions, and the HTTP mapping of task operations onto `corkboard-tasks`.
-//! Later work implements the routes in `openapi/openapi.yaml`. Claim SQL,
-//! outbox publishing, dispatch, and lease sweeping stay in their own crates.
+//! Claim SQL, outbox publishing, dispatch, and lease sweeping stay in their own
+//! crates.
 //!
 //! Post inserts must take a transaction-level advisory lock on `thread_id`
 //! before writing, because identity values can commit out of order. See the
 //! comments in `corkboard-db` migrations.
+//!
+//! Unread reads use an at-least-once peek-then-ack cursor so a dropped
+//! `GET /v1/unread` response cannot permanently hide posts. See [`routes`].
+
+mod auth;
+mod error;
+mod models;
+mod outbox;
+mod routes;
+mod state;
+
+use sqlx::PgPool;
+
+pub use auth::hash_credential;
+pub use routes::router;
+pub use state::AppState;
 
 /// OpenAPI document for the board API.
 pub const OPENAPI_SPEC: &str = include_str!("../../../openapi/openapi.yaml");
@@ -34,6 +50,22 @@ pub fn tasks_crate_version() -> &'static str {
 /// Returns the crate version from `Cargo.toml`.
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
+}
+
+/// Connect, migrate, and serve the board API until shutdown.
+pub async fn run_from_env() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let pool = corkboard_db::connect_from_env().await?;
+    corkboard_db::migrate(&pool).await?;
+    serve(pool).await
+}
+
+/// Serve the board API on `CORKBOARD_BIND` or `127.0.0.1:8080`.
+pub async fn serve(pool: PgPool) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let bind = std::env::var("CORKBOARD_BIND").unwrap_or_else(|_| "127.0.0.1:8080".to_owned());
+    let listener = tokio::net::TcpListener::bind(&bind).await?;
+    eprintln!("corkboard-api listening on {bind}");
+    axum::serve(listener, router(AppState::new(pool))).await?;
+    Ok(())
 }
 
 #[cfg(test)]
