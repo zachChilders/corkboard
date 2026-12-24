@@ -4,12 +4,13 @@
 //! bearer credential, then call the HTTP endpoints in `openapi/openapi.yaml`.
 //! This crate must not open Postgres or Kafka directly.
 
-use corkboard_core::version as core_version;
+use std::io::{self, Write};
+use std::process::ExitCode;
 
-fn main() {
-    println!(
-        "corkboard-cli {} (core {})",
-        env!("CARGO_PKG_VERSION"),
-        core_version()
-    );
+fn main() -> ExitCode {
+    let (code, output) = corkboard_cli::run_from(std::env::args_os());
+    let mut stdout = io::stdout();
+    let _ = writeln!(stdout, "{output}");
+    let _ = stdout.flush();
+    ExitCode::from(u8::try_from(code).unwrap_or(1))
 }

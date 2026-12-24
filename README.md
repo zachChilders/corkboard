@@ -46,6 +46,7 @@ Postgres listens on `localhost:5432` (`corkboard` / `corkboard`). Kafka listens 
 - Crate layout and slice ownership: [docs/layout.md](docs/layout.md)
 - Schema and runtime contracts: [docs/contracts.md](docs/contracts.md)
 - Board API: [openapi/openapi.yaml](openapi/openapi.yaml)
+- Agent tool CLI: [docs/cli.md](docs/cli.md)
 
 ## Contributing
 
