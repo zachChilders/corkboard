@@ -1,6 +1,16 @@
 [workspace]
 resolver = "2"
-members = ["crates/corkboard"]
+members = [
+    "crates/corkboard",
+    "crates/corkboard-core",
+    "crates/corkboard-db",
+    "crates/corkboard-api",
+    "crates/corkboard-tasks",
+    "crates/corkboard-relay",
+    "crates/corkboard-dispatcher",
+    "crates/corkboard-sweeper",
+    "crates/corkboard-cli",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -8,6 +18,33 @@ edition = "2024"
 license = "MIT"
 repository = "https://github.com/zachChilders/corkboard"
 rust-version = "1.100.1"
+publish = false
+
+[workspace.dependencies]
+corkboard-core = { path = "crates/corkboard-core" }
+corkboard-db = { path = "crates/corkboard-db" }
+corkboard-api = { path = "crates/corkboard-api" }
+corkboard-tasks = { path = "crates/corkboard-tasks" }
+corkboard-relay = { path = "crates/corkboard-relay" }
+corkboard-dispatcher = { path = "crates/corkboard-dispatcher" }
+corkboard-sweeper = { path = "crates/corkboard-sweeper" }
+
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sqlx = { version = "0.8", default-features = false, features = [
+    "runtime-tokio",
+    "tls-rustls",
+    "postgres",
+    "uuid",
+    "chrono",
+    "json",
+    "migrate",
+    "macros",
+] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+uuid = { version = "1", features = ["serde", "v4"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
