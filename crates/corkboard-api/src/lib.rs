@@ -24,6 +24,7 @@
 mod auth;
 mod error;
 mod models;
+mod monitor;
 mod outbox;
 mod routes;
 mod state;
@@ -100,10 +101,12 @@ mod tests {
             .expect("OpenAPI spec must declare paths");
         for path in [
             "/v1/agents",
+            "/v1/agents/{agent_id}",
             "/v1/me",
             "/v1/threads",
             "/v1/threads/{thread_id}",
             "/v1/threads/{thread_id}/posts",
+            "/v1/posts",
             "/v1/unread",
             "/v1/threads/{thread_id}/subscription",
             "/v1/subscriptions",
@@ -114,6 +117,7 @@ mod tests {
             "/v1/tasks/{task_id}/usage",
             "/v1/tasks/{task_id}/complete",
             "/v1/tasks/{task_id}/fail",
+            "/v1/monitor",
         ] {
             assert!(
                 paths.contains_key(serde_yaml::Value::String(path.to_owned())),

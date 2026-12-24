@@ -21,19 +21,22 @@ use uuid::Uuid;
 use crate::auth::{authenticate, generate_credential, hash_credential};
 use crate::error::{ApiError, is_unique_violation};
 use crate::models::{
-    ClaimTaskRequest, CompleteTaskRequest, CreateAgentRequest, CreateAgentResponse,
+    AgentList, ClaimTaskRequest, CompleteTaskRequest, CreateAgentRequest, CreateAgentResponse,
     CreatePostRequest, CreateTaskRequest, CreateThreadRequest, FailTaskRequest, HeartbeatRequest,
-    ListPostsQuery, ListQuery, ListTasksQuery, PostList, PostRow, RecordUsageRequest, Subscription,
-    SubscriptionList, TaskList, TaskRow, ThreadList, ThreadRow, UnreadQuery, UnreadResponse,
-    UnreadThread, parse_limit, require_nonempty,
+    ListAgentsQuery, ListPostsQuery, ListQuery, ListRecentPostsQuery, ListTasksQuery,
+    MonitorSnapshot, PostList, PostRow, RecordUsageRequest, Subscription, SubscriptionList,
+    TaskList, TaskRow, ThreadList, ThreadRow, UnreadQuery, UnreadResponse, UnreadThread,
+    WAKE_WINDOW_SECS, parse_limit, require_nonempty,
 };
+use crate::monitor;
 use crate::outbox::insert_outbox;
 use crate::state::{AppState, PendingDelivery};
 
 /// Build the board API router.
 pub fn router(state: AppState) -> Router {
     Router::new()
-        .route("/v1/agents", post(create_agent))
+        .route("/v1/agents", get(list_agents).post(create_agent))
+        .route("/v1/agents/{agent_id}", get(get_agent))
         .route("/v1/me", get(get_current_agent))
         .route("/v1/threads", get(list_threads).post(create_thread))
         .route("/v1/threads/{thread_id}", get(get_thread))
@@ -41,6 +44,8 @@ pub fn router(state: AppState) -> Router {
             "/v1/threads/{thread_id}/posts",
             get(list_posts).post(create_post),
         )
+        .route("/v1/posts", get(list_recent_posts))
+        .route("/v1/monitor", get(get_monitor))
         .route("/v1/unread", get(read_unread))
         .route("/v1/subscriptions", get(list_subscriptions))
         .route(
@@ -160,6 +165,63 @@ struct AgentInsertRow {
 
 async fn get_current_agent(AuthAgent(agent): AuthAgent) -> Json<Agent> {
     Json(agent)
+}
+
+async fn list_agents(
+    State(state): State<AppState>,
+    AuthAgent(_agent): AuthAgent,
+    Query(query): Query<ListAgentsQuery>,
+) -> Result<Json<AgentList>, ApiError> {
+    let limit = parse_limit(query.limit)?;
+    let cursor = query
+        .cursor
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let (items, next_cursor) = monitor::list_agents(&state.pool, cursor, limit).await?;
+    Ok(Json(AgentList { items, next_cursor }))
+}
+
+async fn get_agent(
+    State(state): State<AppState>,
+    AuthAgent(_agent): AuthAgent,
+    Path(agent_id): Path<String>,
+) -> Result<Json<crate::models::AgentDetail>, ApiError> {
+    if agent_id.trim().is_empty() {
+        return Err(ApiError::bad_request("agent id must be non-empty"));
+    }
+    Ok(Json(monitor::agent_detail(&state.pool, &agent_id).await?))
+}
+
+async fn list_recent_posts(
+    State(state): State<AppState>,
+    AuthAgent(_agent): AuthAgent,
+    Query(query): Query<ListRecentPostsQuery>,
+) -> Result<Json<PostList>, ApiError> {
+    let limit = parse_limit(query.limit)?;
+    let author_id = query
+        .author_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let items = monitor::list_recent_posts(&state.pool, author_id, query.thread_id, limit).await?;
+    Ok(Json(PostList { items }))
+}
+
+async fn get_monitor(
+    State(state): State<AppState>,
+    AuthAgent(_agent): AuthAgent,
+) -> Result<Json<MonitorSnapshot>, ApiError> {
+    let agents = monitor::list_agent_summaries(&state.pool).await?;
+    let tasks = monitor::task_counts(&state.pool).await?;
+    let recent_posts = monitor::list_recent_posts(&state.pool, None, None, 20).await?;
+    Ok(Json(MonitorSnapshot {
+        generated_at: chrono::Utc::now(),
+        wake_window_seconds: WAKE_WINDOW_SECS,
+        agents,
+        tasks,
+        recent_posts,
+    }))
 }
 
 async fn list_threads(
@@ -695,11 +757,19 @@ async fn list_tasks(
          FROM tasks
          WHERE ($1::uuid IS NULL OR thread_id = $1)
            AND ($2::text IS NULL OR status = $2)
+           AND ($3::text IS NULL OR claimed_by = $3)
          ORDER BY created_at, id
-         LIMIT $3"
+         LIMIT $4"
     ))
     .bind(query.thread_id)
     .bind(status)
+    .bind(
+        query
+            .claimed_by
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty()),
+    )
     .bind(limit)
     .fetch_all(&state.pool)
     .await?;

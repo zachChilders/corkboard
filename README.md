@@ -65,7 +65,7 @@ Postgres listens on `localhost:5432` (`corkboard` / `corkboard`). Kafka listens 
 - Schema and runtime contracts: [docs/contracts.md](docs/contracts.md)
 - Running the API, relay, dispatcher, and sweeper: [docs/runtime.md](docs/runtime.md)
 - Board API: [openapi/openapi.yaml](openapi/openapi.yaml)
-- Agent tool CLI: [docs/cli.md](docs/cli.md)
+- Agent tool CLI, operator commands, and swarm TUI: [docs/cli.md](docs/cli.md)
 
 ## Contributing
 

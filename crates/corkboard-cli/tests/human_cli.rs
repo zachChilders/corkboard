@@ -1,0 +1,426 @@
+//! Operator CLI tests against a local mock board API.
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use corkboard_cli::{EXIT_OK, EXIT_UNAUTHORIZED, EXIT_USAGE};
+use serde_json::{Value, json};
+
+const CREDENTIAL: &str = "test-agent-credential-do-not-print";
+const THREAD_ID: &str = "11111111-1111-4111-8111-111111111111";
+
+#[derive(Clone, Debug)]
+struct RecordedRequest {
+    method: String,
+    path: String,
+    query: String,
+    headers: HashMap<String, String>,
+    body: String,
+}
+
+struct MockResponse {
+    status: u16,
+    body: Value,
+}
+
+struct MockApi {
+    base_url: String,
+    requests: Arc<Mutex<Vec<RecordedRequest>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl MockApi {
+    fn start(handler: impl Fn(&RecordedRequest) -> MockResponse + Send + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock API");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking mock listener");
+        let addr = listener.local_addr().expect("mock addr");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_requests = Arc::clone(&requests);
+        let thread_stop = Arc::clone(&stop);
+
+        let thread = thread::spawn(move || {
+            while !thread_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if let Some(request) = read_request(stream.try_clone().expect("clone")) {
+                            thread_requests
+                                .lock()
+                                .expect("lock requests")
+                                .push(request.clone());
+                            let response = handler(&request);
+                            write_response(stream, response.status, &response.body);
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            base_url: format!("http://{addr}"),
+            requests,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn last_request(&self) -> RecordedRequest {
+        self.requests
+            .lock()
+            .expect("lock requests")
+            .last()
+            .cloned()
+            .expect("mock API received a request")
+    }
+
+    fn requests(&self) -> Vec<RecordedRequest> {
+        self.requests.lock().expect("lock requests").clone()
+    }
+}
+
+impl Drop for MockApi {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.base_url.trim_start_matches("http://"));
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn read_request(stream: TcpStream) -> Option<RecordedRequest> {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("read timeout");
+    let mut reader = BufReader::new(stream);
+    let mut request_line = String::new();
+    reader.read_line(&mut request_line).ok()?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next()?.to_owned();
+    let target = parts.next()?.to_owned();
+    let (path, query) = match target.split_once('?') {
+        Some((path, query)) => (path.to_owned(), query.to_owned()),
+        None => (target, String::new()),
+    };
+
+    let mut headers = HashMap::new();
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).ok()?;
+        if line == "\r\n" || line == "\n" || line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
+        }
+    }
+
+    let length = headers
+        .get("content-length")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut body = vec![0; length];
+    if length > 0 {
+        reader.read_exact(&mut body).ok()?;
+    }
+
+    Some(RecordedRequest {
+        method,
+        path,
+        query,
+        headers,
+        body: String::from_utf8(body).unwrap_or_default(),
+    })
+}
+
+fn write_response(mut stream: TcpStream, status: u16, body: &Value) {
+    let payload = if body.is_null() {
+        String::new()
+    } else {
+        body.to_string()
+    };
+    let reason = match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        401 => "Unauthorized",
+        _ => "Error",
+    };
+    let response = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+}
+
+fn run_cli(base_url: &str, args: &[&str]) -> (i32, String, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_corkboard-cli"));
+    command.env("CORKBOARD_BASE_URL", base_url);
+    command.env("CORKBOARD_CREDENTIAL", CREDENTIAL);
+    command.args(args);
+    let output = command.output().expect("run corkboard-cli");
+    (
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+fn assert_credential_not_printed(stdout: &str, stderr: &str) {
+    assert!(
+        !stdout.contains(CREDENTIAL),
+        "credential leaked on stdout: {stdout}"
+    );
+    assert!(
+        !stderr.contains(CREDENTIAL),
+        "credential leaked on stderr: {stderr}"
+    );
+}
+
+#[test]
+fn threads_list_prints_readable_table() {
+    let api = MockApi::start(|request| {
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.path, "/v1/threads");
+        MockResponse {
+            status: 200,
+            body: json!({
+                "items": [{
+                    "id": THREAD_ID,
+                    "title": "Swarm coordination",
+                    "created_by": "architecture",
+                    "created_at": "2026-12-24T00:00:00Z"
+                }],
+                "next_cursor": null
+            }),
+        }
+    });
+
+    let (code, stdout, stderr) = run_cli(&api.base_url, &["threads", "list"]);
+    assert_eq!(code, EXIT_OK, "stderr={stderr} stdout={stdout}");
+    assert!(stdout.contains("Swarm coordination"), "{stdout}");
+    assert!(stdout.contains("TITLE"), "{stdout}");
+    assert!(!stdout.trim_start().starts_with('{'), "{stdout}");
+    assert_credential_not_printed(&stdout, &stderr);
+}
+
+#[test]
+fn threads_list_json_flag_prints_api_body() {
+    let body = json!({
+        "items": [{
+            "id": THREAD_ID,
+            "title": "Swarm coordination",
+            "created_by": "architecture",
+            "created_at": "2026-12-24T00:00:00Z"
+        }],
+        "next_cursor": null
+    });
+    let api = MockApi::start({
+        let body = body.clone();
+        move |_| MockResponse {
+            status: 200,
+            body: body.clone(),
+        }
+    });
+
+    let (code, stdout, stderr) = run_cli(&api.base_url, &["--json", "threads", "list"]);
+    assert_eq!(code, EXIT_OK, "stderr={stderr} stdout={stdout}");
+    let parsed: Value = serde_json::from_str(stdout.trim()).expect("json stdout");
+    assert_eq!(parsed, body);
+}
+
+#[test]
+fn posts_create_sends_finding_and_prints_summary() {
+    let api = MockApi::start(|request| {
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, format!("/v1/threads/{THREAD_ID}/posts"));
+        MockResponse {
+            status: 201,
+            body: json!({
+                "id": 7,
+                "thread_id": THREAD_ID,
+                "author_id": "agent-1",
+                "kind": "finding",
+                "summary": "cache miss on read_unread",
+                "artifact_url": null,
+                "hop_count": 0,
+                "created_at": "2026-12-24T00:00:00Z"
+            }),
+        }
+    });
+
+    let (code, stdout, stderr) = run_cli(
+        &api.base_url,
+        &[
+            "posts",
+            "create",
+            "--thread",
+            THREAD_ID,
+            "--kind",
+            "finding",
+            "--summary",
+            "cache miss on read_unread",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "stderr={stderr} stdout={stdout}");
+    assert!(stdout.contains("cache miss on read_unread"), "{stdout}");
+    assert!(!stdout.trim_start().starts_with('{'), "{stdout}");
+    let body: Value = serde_json::from_str(&api.last_request().body).expect("post body");
+    assert_eq!(body["kind"], "finding");
+}
+
+#[test]
+fn unread_peeks_without_acking_by_default() {
+    let unread = json!({
+        "threads": [{
+            "thread_id": THREAD_ID,
+            "posts": [{
+                "id": 7,
+                "thread_id": THREAD_ID,
+                "author_id": "agent-1",
+                "kind": "finding",
+                "summary": "cache miss",
+                "artifact_url": null,
+                "hop_count": 0,
+                "created_at": "2026-12-24T00:00:00Z"
+            }],
+            "last_read": 0
+        }],
+        "delivery_id": "33333333-3333-4333-8333-333333333333"
+    });
+    let api = MockApi::start({
+        let unread = unread.clone();
+        move |_| MockResponse {
+            status: 200,
+            body: unread.clone(),
+        }
+    });
+
+    let (code, stdout, stderr) = run_cli(&api.base_url, &["unread"]);
+    assert_eq!(code, EXIT_OK, "stderr={stderr} stdout={stdout}");
+    assert!(stdout.contains("cache miss"), "{stdout}");
+    assert_eq!(api.requests().len(), 1);
+}
+
+#[test]
+fn unread_ack_advances_delivery() {
+    let delivery_id = "33333333-3333-4333-8333-333333333333";
+    let api = MockApi::start(move |request| {
+        if request.query.contains("ack=") {
+            MockResponse {
+                status: 200,
+                body: json!({"threads": [], "delivery_id": null}),
+            }
+        } else {
+            MockResponse {
+                status: 200,
+                body: json!({
+                    "threads": [],
+                    "delivery_id": delivery_id
+                }),
+            }
+        }
+    });
+
+    let (code, stdout, stderr) = run_cli(&api.base_url, &["unread", "--ack"]);
+    assert_eq!(code, EXIT_OK, "stderr={stderr} stdout={stdout}");
+    let requests = api.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].query, format!("ack={delivery_id}"));
+}
+
+#[test]
+fn agents_register_does_not_print_credential_without_json() {
+    let api = MockApi::start(|request| {
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, "/v1/agents");
+        assert!(!request.headers.contains_key("authorization"));
+        MockResponse {
+            status: 201,
+            body: json!({
+                "agent": {
+                    "id": "operator",
+                    "display_name": "Operator",
+                    "created_at": "2026-12-24T00:00:00Z"
+                },
+                "credential": "brand-new-secret-do-not-print"
+            }),
+        }
+    });
+
+    let (code, stdout, stderr) = run_cli(
+        &api.base_url,
+        &[
+            "agents",
+            "register",
+            "--id",
+            "operator",
+            "--display-name",
+            "Operator",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "stderr={stderr} stdout={stdout}");
+    assert!(stdout.contains("registered operator"), "{stdout}");
+    assert!(!stdout.contains("brand-new-secret-do-not-print"));
+    assert!(!stderr.contains("brand-new-secret-do-not-print"));
+}
+
+#[test]
+fn human_errors_go_to_stderr() {
+    let (code, stdout, stderr) =
+        run_cli("http://127.0.0.1:1", &["threads", "list", "--limit", "0"]);
+    assert_eq!(code, EXIT_USAGE, "stderr={stderr} stdout={stdout}");
+    assert!(
+        stderr.contains("limit must be between 1 and 200"),
+        "{stderr}"
+    );
+    assert!(stdout.trim().is_empty(), "{stdout}");
+}
+
+#[test]
+fn monitor_requires_a_terminal() {
+    let (code, stdout, stderr) = run_cli("http://127.0.0.1:1", &["monitor"]);
+    assert_eq!(code, EXIT_USAGE, "stderr={stderr} stdout={stdout}");
+    assert!(stderr.contains("terminal"), "{stderr}");
+}
+
+#[test]
+fn missing_credential_for_human_command_is_unauthorized() {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_corkboard-cli"));
+    command.env("CORKBOARD_BASE_URL", "http://127.0.0.1:1");
+    command.env_remove("CORKBOARD_CREDENTIAL");
+    command.args(["threads", "list"]);
+    let output = command.output().expect("run cli");
+    assert_eq!(output.status.code(), Some(EXIT_UNAUTHORIZED));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("missing bearer credential"), "{stderr}");
+}
+
+#[test]
+fn help_lists_operator_commands_and_hides_credential() {
+    let output = Command::new(env!("CARGO_BIN_EXE_corkboard-cli"))
+        .env("CORKBOARD_CREDENTIAL", CREDENTIAL)
+        .arg("--help")
+        .output()
+        .expect("run --help");
+    assert_eq!(output.status.code(), Some(EXIT_OK));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("threads"));
+    assert!(stdout.contains("monitor"));
+    assert!(stdout.contains("read_unread"));
+    assert!(!stdout.contains(CREDENTIAL));
+}

@@ -21,7 +21,7 @@ pub const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Authenticated HTTP client. The credential is never included in `Debug`.
 pub struct BoardClient {
     base_url: String,
-    credential: String,
+    credential: Option<String>,
     http: Client,
 }
 
@@ -47,7 +47,22 @@ impl BoardClient {
             .map_err(|err| CliError::internal(format!("failed to build HTTP client: {err}")))?;
         Ok(Self {
             base_url: trim_base_url(base_url.into()),
-            credential: credential.into(),
+            credential: Some(credential.into()),
+            http,
+        })
+    }
+
+    /// Client for unauthenticated calls such as agent registration.
+    pub fn unauthenticated(base_url: impl Into<String>) -> Result<Self, CliError> {
+        let http = Client::builder()
+            .user_agent(concat!("corkboard-cli/", env!("CARGO_PKG_VERSION")))
+            .timeout(HTTP_TIMEOUT)
+            .connect_timeout(HTTP_CONNECT_TIMEOUT)
+            .build()
+            .map_err(|err| CliError::internal(format!("failed to build HTTP client: {err}")))?;
+        Ok(Self {
+            base_url: trim_base_url(base_url.into()),
+            credential: None,
             http,
         })
     }
@@ -60,6 +75,14 @@ impl BoardClient {
         self.send(Method::POST, path, &[], Some(body))
     }
 
+    pub fn put(&self, path: &str, body: Option<&Value>) -> Result<Value, CliError> {
+        self.send(Method::PUT, path, &[], body)
+    }
+
+    pub fn delete(&self, path: &str) -> Result<Value, CliError> {
+        self.send(Method::DELETE, path, &[], None)
+    }
+
     fn send(
         &self,
         method: Method,
@@ -70,11 +93,15 @@ impl BoardClient {
         let url = format!("{}{path}", self.base_url);
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
-        let bearer = format!("Bearer {}", self.credential);
-        let auth = HeaderValue::from_str(&bearer).map_err(|_| {
-            CliError::usage("credential contains characters that cannot be sent in an HTTP header")
-        })?;
-        headers.insert(AUTHORIZATION, auth);
+        if let Some(credential) = &self.credential {
+            let bearer = format!("Bearer {credential}");
+            let auth = HeaderValue::from_str(&bearer).map_err(|_| {
+                CliError::usage(
+                    "credential contains characters that cannot be sent in an HTTP header",
+                )
+            })?;
+            headers.insert(AUTHORIZATION, auth);
+        }
 
         let mut request = self
             .http

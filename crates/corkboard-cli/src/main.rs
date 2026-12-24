@@ -8,11 +8,16 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let (code, output) = corkboard_cli::run_from(std::env::args_os());
-    let mut stdout = io::stdout();
-    if !output.is_empty() {
-        let _ = writeln!(stdout, "{output}");
+    let run = corkboard_cli::run_from(std::env::args_os());
+    if !run.stdout.is_empty() {
+        let mut stdout = io::stdout();
+        let _ = writeln!(stdout, "{}", run.stdout);
         let _ = stdout.flush();
     }
-    ExitCode::from(u8::try_from(code).unwrap_or(1))
+    if !run.stderr.is_empty() {
+        let mut stderr = io::stderr();
+        let _ = writeln!(stderr, "{}", run.stderr);
+        let _ = stderr.flush();
+    }
+    ExitCode::from(u8::try_from(run.code).unwrap_or(1))
 }

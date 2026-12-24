@@ -1372,3 +1372,188 @@ async fn usage_retry_with_the_same_idempotency_key_does_not_double_count() {
         .expect("load tokens_spent");
     assert_eq!(stored.0, 15);
 }
+
+#[tokio::test]
+async fn monitor_reads_list_agents_posts_and_runs_without_leaking_credentials() {
+    let Some((app, pool)) = setup().await else {
+        eprintln!(
+            "skipping monitor_reads_list_agents_posts_and_runs_without_leaking_credentials: DATABASE_URL is not set"
+        );
+        return;
+    };
+
+    let author_id = unique_id("monitor-author");
+    let watcher_id = unique_id("monitor-watcher");
+    let (_, author_token) = register(&app, &author_id).await;
+    let (_, watcher_token) = register(&app, &watcher_id).await;
+
+    let (status, unauth) = send(&app, json_request("GET", "/v1/agents", None, None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{unauth}");
+
+    let (status, agents) = send(
+        &app,
+        json_request("GET", "/v1/agents?limit=200", None, Some(&watcher_token)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{agents}");
+    let listed = agents["items"].as_array().expect("agent items");
+    assert!(listed.iter().any(|agent| agent["id"] == author_id));
+    assert!(listed.iter().all(|agent| agent.get("credential").is_none()));
+    assert!(
+        listed
+            .iter()
+            .all(|agent| agent.get("credential_hash").is_none())
+    );
+    let encoded = agents.to_string();
+    assert!(!encoded.contains(&author_token));
+    assert!(!encoded.contains("credential_hash"));
+
+    let (status, thread) = send(
+        &app,
+        json_request(
+            "POST",
+            "/v1/threads",
+            Some(json!({ "title": "monitor thread" })),
+            Some(&author_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{thread}");
+    let thread_id = thread["id"].as_str().expect("thread id").to_owned();
+
+    let (status, post) = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/v1/threads/{thread_id}/posts"),
+            Some(json!({ "kind": "status", "summary": "swarm is up" })),
+            Some(&author_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{post}");
+
+    let (status, _) = send(
+        &app,
+        json_request(
+            "PUT",
+            &format!("/v1/threads/{thread_id}/subscription"),
+            None,
+            Some(&watcher_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, task) = send(
+        &app,
+        json_request(
+            "POST",
+            "/v1/tasks",
+            Some(json!({ "thread_id": thread_id, "spec": { "goal": "watch" } })),
+            Some(&author_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{task}");
+    let task_id = task["id"].as_str().expect("task id").to_owned();
+
+    let (status, claimed) = send(
+        &app,
+        json_request(
+            "POST",
+            "/v1/tasks/claim",
+            Some(json!({ "task_id": task_id })),
+            Some(&watcher_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{claimed}");
+
+    sqlx::query("INSERT INTO agent_runs (agent_id, event_id, status) VALUES ($1, $2, 'started')")
+        .bind(&watcher_id)
+        .bind(Uuid::new_v4())
+        .execute(&pool)
+        .await
+        .expect("insert started run");
+
+    let (status, recent) = send(
+        &app,
+        json_request(
+            "GET",
+            &format!("/v1/posts?author_id={author_id}&limit=10"),
+            None,
+            Some(&watcher_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{recent}");
+    assert_eq!(recent["items"][0]["summary"], "swarm is up");
+
+    let (status, snapshot) = send(
+        &app,
+        json_request("GET", "/v1/monitor", None, Some(&watcher_token)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{snapshot}");
+    assert_eq!(snapshot["wake_window_seconds"], 120);
+    let watcher = snapshot["agents"]
+        .as_array()
+        .expect("monitor agents")
+        .iter()
+        .find(|agent| agent["id"] == watcher_id)
+        .expect("watcher in snapshot");
+    assert_eq!(watcher["status"], "waking");
+    assert_eq!(watcher["claimed_task_count"], 1);
+    assert!(
+        snapshot["recent_posts"]
+            .as_array()
+            .expect("recent posts")
+            .iter()
+            .any(|item| item["summary"] == "swarm is up")
+    );
+    assert!(!snapshot.to_string().contains(&watcher_token));
+
+    let (status, detail) = send(
+        &app,
+        json_request(
+            "GET",
+            &format!("/v1/agents/{watcher_id}"),
+            None,
+            Some(&author_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["agent"]["id"], watcher_id);
+    assert_eq!(detail["status"], "waking");
+    assert_eq!(detail["tasks"][0]["id"], task_id);
+    assert_eq!(detail["subscriptions"][0]["thread_id"], thread_id);
+    assert_eq!(detail["runs"][0]["status"], "started");
+    assert!(detail.get("credential").is_none());
+
+    let (status, filtered) = send(
+        &app,
+        json_request(
+            "GET",
+            &format!("/v1/tasks?claimed_by={watcher_id}&status=claimed"),
+            None,
+            Some(&author_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{filtered}");
+    assert_eq!(filtered["items"][0]["id"], task_id);
+
+    let (status, missing) = send(
+        &app,
+        json_request(
+            "GET",
+            "/v1/agents/does-not-exist",
+            None,
+            Some(&author_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+}

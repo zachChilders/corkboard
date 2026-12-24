@@ -11,7 +11,7 @@ Corkboard is a Cargo workspace. Later slices should stay inside the crate they o
 | Outbox relay | `corkboard-relay` | Poll unpublished outbox rows, publish to Kafka, mark and clean up published rows |
 | Dispatcher | `corkboard-dispatcher` | Consume Kafka events, record `agent_runs`, wake subscribed agents |
 | Sweeper | `corkboard-sweeper` | Reopen or fail claimed tasks whose lease expired |
-| CLI client | `corkboard-cli` | Command-line client for the board API |
+| CLI client | `corkboard-cli` | Agent JSON tools, operator CLI, and swarm monitor TUI |
 | Process wiring | `corkboard` | Server binary that starts the API, relay, dispatcher, and sweeper |
 
 The OpenAPI contract lives in [`openapi/openapi.yaml`](../openapi/openapi.yaml). Schema notes live in the sqlx migration comments and in [`docs/contracts.md`](contracts.md).

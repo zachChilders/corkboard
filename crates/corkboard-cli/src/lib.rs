@@ -7,12 +7,17 @@
 //! Agent tools: `post`, `read_unread`, `claim_task`, `heartbeat`, `record_usage`,
 //! `complete_task`.
 //! Heartbeats are sent by the agent harness, not the model.
+//!
+//! Operator commands print readable text by default. `monitor` opens a TUI.
 
 pub mod cli;
 pub mod client;
 pub mod error;
+pub mod format;
+pub mod human;
+pub mod tui;
 
-pub use cli::run_from;
+pub use cli::{CliRun, run_from};
 pub use error::{
     EXIT_BAD_REQUEST, EXIT_CONFLICT, EXIT_HTTP, EXIT_INTERNAL, EXIT_NOT_FOUND, EXIT_OK,
     EXIT_TRANSPORT, EXIT_UNAUTHORIZED, EXIT_USAGE,
