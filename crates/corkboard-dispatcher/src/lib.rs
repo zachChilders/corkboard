@@ -4,10 +4,95 @@
 //! and waking agents that subscribe to the affected thread. The relay crate
 //! publishes the events; this crate decides who to wake. It does not poll the
 //! outbox and does not implement claim SQL.
+//!
+//! # Kafka
+//!
+//! The dispatcher joins a consumer group on topic [`BOARD_EVENTS_TOPIC`].
+//! Record values use the relay JSON format (`id`, `aggregatetype`,
+//! `aggregateid`, `type`, `payload`, `created_at`). `id` is stored as
+//! `agent_runs.event_id`. The thread id is taken from `payload.thread_id`
+//! (with the same fallbacks the relay uses for the Kafka key). Event order
+//! is not assumed: a retried publish can land after a later row.
+//!
+//! Offsets are committed only after the `agent_runs` inserts for that record
+//! are durable, so a crash loses no wakeups. Auto-commit is disabled.
+//!
+//! # Subscriptions and self-wakes
+//!
+//! [`wakes_subscribers`] decides which event types notify a thread.
+//! Subscribers of the affected thread are loaded from `subscriptions`. The
+//! actor named on the payload (`author_id`, `claimed_by`,
+//! `previous_claimed_by`) is not woken by its own event, so an agent that
+//! posts or finishes a task is not immediately started again for that write.
+//! Other subscribers still wake.
+//!
+//! # Dedupe and batching
+//!
+//! Each `(agent_id, event_id)` is inserted into `agent_runs` with
+//! `ON CONFLICT DO NOTHING`. Replaying the topic or at-least-once redelivery
+//! therefore records no second run. Several new events for the same agent
+//! inside [`DispatcherConfig::batch_window`] produce one wakeup.
+//!
+//! # Recovery
+//!
+//! A run is inserted before the wake adapter is called. If the process
+//! crashes after that insert, [`Dispatcher::recover`] starts recorded runs
+//! that this process has not yet woken. Kafka offsets may already have been
+//! committed, so recovery reads `agent_runs` rather than relying on
+//! redelivery.
+//!
+//! The current `agent_runs.status` check allows only `started`, `succeeded`,
+//! and `failed`. There is no "recorded but not woken" value, so recovery
+//! treats `started` as the durable record of a run the dispatcher accepted.
+//! After a process restart, agents whose runs are still `started` may be
+//! woken again. Adding a pending status or a `woken_at` column would close
+//! that gap; this slice does not change migrations.
+//!
+//! # Wake adapter
+//!
+//! [`wake::WakeAdapter`] starts a run. Tests use [`wake::RecordingWakeAdapter`].
+//! Production logs wakeups unless `CORKBOARD_WAKE_WEBHOOKS` maps each agent
+//! to a Grok Bot routine webhook URL and `Authorization` header copied from
+//! that Bot's routine panel.
+//!
+//! # Configuration
+//!
+//! [`DispatcherConfig::from_env`] reads `DATABASE_URL`,
+//! `KAFKA_BOOTSTRAP_SERVERS` (default `localhost:9092`; Compose services
+//! should use `kafka:19092`), consumer group, and batching window.
+
+mod config;
+mod consumer;
+mod dispatcher;
+mod error;
+mod message;
+mod store;
+mod wake;
 
 use corkboard_core::EventType;
 
+pub use config::{
+    AgentWebhook, DEFAULT_BATCH_WINDOW, DEFAULT_CONSUMER_GROUP, DEFAULT_KAFKA_BOOTSTRAP_SERVERS,
+    DispatcherConfig,
+};
+pub use consumer::{ConsumedRecord, EventConsumer, KafkaEventConsumer};
+pub use dispatcher::{Dispatcher, IngestStats, run_from_env};
+pub use error::DispatchError;
+pub use message::{BoardEvent, parse_event_type, thread_id_for_event};
+pub use wake::{
+    ConfiguredWakeAdapter, LoggingWakeAdapter, RecordingWakeAdapter, WakeAdapter, WakeRequest,
+    WebhookWakeAdapter, wake_adapter_from_config,
+};
+
+/// Kafka topic the relay publishes board events to.
+pub const BOARD_EVENTS_TOPIC: &str = "corkboard.events";
+
 /// Returns true when this event type should wake thread subscribers.
+///
+/// Heartbeats are frequent lease extensions and do not wake anyone.
+/// `thread_created` has no subscribers yet. `subscription_changed` is an
+/// agent updating its own cursor or membership, which should not start runs
+/// for the rest of the thread.
 pub fn wakes_subscribers(event_type: EventType) -> bool {
     matches!(
         event_type,
@@ -20,7 +105,7 @@ pub fn wakes_subscribers(event_type: EventType) -> bool {
     )
 }
 
-/// Database crate the dispatcher will use for subscriptions and `agent_runs`.
+/// Database crate the dispatcher uses for subscriptions and `agent_runs`.
 pub fn db_crate_version() -> &'static str {
     corkboard_db::version()
 }
@@ -31,12 +116,4 @@ pub fn version() -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn post_created_wakes_subscribers() {
-        assert!(wakes_subscribers(EventType::PostCreated));
-        assert!(!wakes_subscribers(EventType::TaskHeartbeat));
-    }
-}
+mod tests;
