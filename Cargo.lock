@@ -272,8 +272,13 @@ dependencies = [
 name = "corkboard-tasks"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "corkboard-core",
  "corkboard-db",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
