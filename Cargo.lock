@@ -337,6 +337,8 @@ dependencies = [
  "corkboard-relay",
  "corkboard-sweeper",
  "corkboard-tasks",
+ "sqlx",
+ "tokio",
 ]
 
 [[package]]

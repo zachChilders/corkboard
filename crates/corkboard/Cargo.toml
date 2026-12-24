@@ -16,6 +16,8 @@ corkboard-dispatcher.workspace = true
 corkboard-relay.workspace = true
 corkboard-sweeper.workspace = true
 corkboard-tasks.workspace = true
+sqlx.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }
 
 [lints]
 workspace = true
