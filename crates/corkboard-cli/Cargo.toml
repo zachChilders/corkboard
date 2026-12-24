@@ -1,6 +1,6 @@
 [package]
 name = "corkboard-cli"
-description = "CLI client skeleton for the Corkboard board API"
+description = "CLI client for the Corkboard board API agent tools"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,12 +8,25 @@ repository.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[lib]
+name = "corkboard_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "corkboard-cli"
 path = "src/main.rs"
 
 [dependencies]
 corkboard-core.workspace = true
+clap = { version = "4", features = ["derive", "env"] }
+reqwest = { version = "0.12", default-features = false, features = [
+    "blocking",
+    "json",
+    "rustls-tls",
+] }
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true
