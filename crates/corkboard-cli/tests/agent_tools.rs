@@ -89,6 +89,10 @@ impl MockApi {
             .cloned()
             .expect("mock API received a request")
     }
+
+    fn requests(&self) -> Vec<RecordedRequest> {
+        self.requests.lock().expect("lock requests").clone()
+    }
 }
 
 impl Drop for MockApi {
@@ -224,6 +228,18 @@ fn parse_stdout(stdout: &str) -> Value {
     })
 }
 
+fn parse_stdout_lines(stdout: &str) -> Vec<Value> {
+    stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            serde_json::from_str(line).unwrap_or_else(|err| {
+                panic!("stdout line was not JSON ({err}): {line}");
+            })
+        })
+        .collect()
+}
+
 fn assert_bearer(request: &RecordedRequest) {
     let header = request
         .headers
@@ -309,9 +325,116 @@ fn read_unread_gets_unread_posts() {
     let (code, stdout, stderr) = run_cli(&api.base_url, &["read_unread", "--limit", "10"]);
     assert_eq!(code, EXIT_OK, "stderr={stderr} stdout={stdout}");
     assert_eq!(parse_stdout(&stdout), unread);
-    let request = api.last_request();
-    assert_bearer(&request);
-    assert_eq!(request.query, "limit=10");
+    let requests = api.requests();
+    assert_eq!(requests.len(), 1, "legacy unread servers must not be acked");
+    assert_bearer(&requests[0]);
+    assert_eq!(requests[0].query, "limit=10");
+}
+
+#[test]
+fn read_unread_peeks_prints_then_acks_delivery_id() {
+    let delivery_id = "33333333-3333-4333-8333-333333333333";
+    let unread = json!({
+        "threads": [{
+            "thread_id": THREAD_ID,
+            "posts": [sample_post()],
+            "last_read": 0
+        }],
+        "delivery_id": delivery_id
+    });
+    let api = MockApi::start({
+        let unread = unread.clone();
+        move |request| {
+            assert_eq!(request.method, "GET");
+            assert_eq!(request.path, "/v1/unread");
+            if request.query.contains("ack=") {
+                MockResponse {
+                    status: 200,
+                    body: json!({"threads": [], "delivery_id": null}),
+                }
+            } else {
+                MockResponse {
+                    status: 200,
+                    body: unread.clone(),
+                }
+            }
+        }
+    });
+
+    let (code, stdout, stderr) = run_cli(&api.base_url, &["read_unread"]);
+    assert_eq!(code, EXIT_OK, "stderr={stderr} stdout={stdout}");
+    assert_eq!(parse_stdout(&stdout), unread);
+
+    let requests = api.requests();
+    assert_eq!(requests.len(), 2);
+    assert_bearer(&requests[0]);
+    assert_eq!(requests[0].query, "");
+    assert_bearer(&requests[1]);
+    assert_eq!(requests[1].query, format!("ack={delivery_id}"));
+}
+
+#[test]
+fn read_unread_null_delivery_id_does_not_ack() {
+    let unread = json!({
+        "threads": [],
+        "delivery_id": null
+    });
+    let api = MockApi::start({
+        let unread = unread.clone();
+        move |_| MockResponse {
+            status: 200,
+            body: unread.clone(),
+        }
+    });
+
+    let (code, stdout, stderr) = run_cli(&api.base_url, &["read_unread"]);
+    assert_eq!(code, EXIT_OK, "stderr={stderr} stdout={stdout}");
+    assert_eq!(parse_stdout(&stdout), unread);
+    assert_eq!(api.requests().len(), 1);
+}
+
+#[test]
+fn read_unread_reports_ack_failure_after_printing_posts() {
+    let delivery_id = "33333333-3333-4333-8333-333333333333";
+    let unread = json!({
+        "threads": [{
+            "thread_id": THREAD_ID,
+            "posts": [sample_post()],
+            "last_read": 0
+        }],
+        "delivery_id": delivery_id
+    });
+    let api = MockApi::start({
+        let unread = unread.clone();
+        move |request| {
+            if request.query.contains("ack=") {
+                MockResponse {
+                    status: 409,
+                    body: json!({
+                        "code": "stale_delivery",
+                        "message": "ack does not match the current unread delivery"
+                    }),
+                }
+            } else {
+                MockResponse {
+                    status: 200,
+                    body: unread.clone(),
+                }
+            }
+        }
+    });
+
+    let (code, stdout, stderr) = run_cli(&api.base_url, &["read_unread"]);
+    assert_eq!(code, EXIT_CONFLICT, "stderr={stderr} stdout={stdout}");
+    let lines = parse_stdout_lines(&stdout);
+    assert_eq!(lines.len(), 2, "stdout={stdout}");
+    assert_eq!(lines[0], unread);
+    assert_eq!(lines[1]["code"], "ack_failed");
+    assert_eq!(lines[1]["posts_printed"], true);
+    assert_eq!(lines[1]["delivery_id"], delivery_id);
+    assert_eq!(lines[1]["http_status"], 409);
+    assert_eq!(lines[1]["cause_code"], "stale_delivery");
+    assert_credential_not_printed(&stdout, &stderr);
 }
 
 #[test]

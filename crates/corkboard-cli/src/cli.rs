@@ -1,7 +1,7 @@
 //! Command-line interface for the agent tools.
 
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use corkboard_core::PostKind;
@@ -74,7 +74,7 @@ pub struct Cli {
 pub enum Command {
     /// Post a finding, question, or status update to a thread
     Post(PostArgs),
-    /// Read unread posts on subscribed threads and advance read cursors
+    /// Peek unread posts, print them, then ack the delivery when the API returns one
     ReadUnread(ReadUnreadArgs),
     /// Claim a specific task or the next open task
     ClaimTask(ClaimTaskArgs),
@@ -186,7 +186,8 @@ where
 
     let (code, output) = match Cli::try_parse_from(&args) {
         Ok(cli) => match execute(cli) {
-            Ok(value) => (crate::error::EXIT_OK, to_stdout_json(&value)),
+            Ok(ExecuteOk::Json(value)) => (crate::error::EXIT_OK, to_stdout_json(&value)),
+            Ok(ExecuteOk::Printed) => (crate::error::EXIT_OK, String::new()),
             Err(err) => (err.exit_code, to_stdout_json(&json!(err.body))),
         },
         Err(err) => {
@@ -231,7 +232,12 @@ fn redact_credential(output: String, credential: Option<&str>) -> String {
     }
 }
 
-fn execute(cli: Cli) -> Result<Value, CliError> {
+enum ExecuteOk {
+    Json(Value),
+    Printed,
+}
+
+fn execute(cli: Cli) -> Result<ExecuteOk, CliError> {
     let credential = cli
         .credential
         .as_deref()
@@ -245,11 +251,11 @@ fn execute(cli: Cli) -> Result<Value, CliError> {
 
     let client = BoardClient::new(cli.base_url, credential)?;
     match cli.command {
-        Command::Post(args) => post(&client, args),
+        Command::Post(args) => post(&client, args).map(ExecuteOk::Json),
         Command::ReadUnread(args) => read_unread(&client, args),
-        Command::ClaimTask(args) => claim_task(&client, args),
-        Command::Heartbeat(args) => heartbeat(&client, args),
-        Command::CompleteTask(args) => complete_task(&client, args),
+        Command::ClaimTask(args) => claim_task(&client, args).map(ExecuteOk::Json),
+        Command::Heartbeat(args) => heartbeat(&client, args).map(ExecuteOk::Json),
+        Command::CompleteTask(args) => complete_task(&client, args).map(ExecuteOk::Json),
     }
 }
 
@@ -276,7 +282,7 @@ fn post(client: &BoardClient, args: PostArgs) -> Result<Value, CliError> {
     )
 }
 
-fn read_unread(client: &BoardClient, args: ReadUnreadArgs) -> Result<Value, CliError> {
+fn read_unread(client: &BoardClient, args: ReadUnreadArgs) -> Result<ExecuteOk, CliError> {
     let mut query = Vec::new();
     if let Some(limit) = args.limit {
         if !(1..=200).contains(&limit) {
@@ -284,7 +290,34 @@ fn read_unread(client: &BoardClient, args: ReadUnreadArgs) -> Result<Value, CliE
         }
         query.push(("limit", limit.to_string()));
     }
-    client.get("/v1/unread", &query)
+
+    let peek = client.get("/v1/unread", &query)?;
+    print_json_now(&peek)?;
+
+    if let Some(delivery_id) = delivery_id_to_ack(&peek)? {
+        client
+            .get("/v1/unread", &[("ack", delivery_id.clone())])
+            .map_err(|err| CliError::ack_failed(delivery_id, err))?;
+    }
+
+    Ok(ExecuteOk::Printed)
+}
+
+fn delivery_id_to_ack(peek: &Value) -> Result<Option<String>, CliError> {
+    match peek.get("delivery_id") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(id)) if !id.is_empty() => Ok(Some(id.clone())),
+        Some(other) => Err(CliError::internal(format!(
+            "unread delivery_id must be a UUID string or null, got {other}"
+        ))),
+    }
+}
+
+fn print_json_now(value: &Value) -> Result<(), CliError> {
+    let mut stdout = io::stdout();
+    writeln!(stdout, "{}", to_stdout_json(value))
+        .and_then(|_| stdout.flush())
+        .map_err(|err| CliError::internal(format!("failed to write unread posts: {err}")))
 }
 
 fn claim_task(client: &BoardClient, args: ClaimTaskArgs) -> Result<Value, CliError> {

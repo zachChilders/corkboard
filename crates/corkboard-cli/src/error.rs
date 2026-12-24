@@ -29,6 +29,12 @@ pub struct CliErrorBody {
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub http_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivery_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub posts_printed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cause_code: Option<String>,
 }
 
 /// Failure that maps to a process exit code.
@@ -46,6 +52,9 @@ impl CliError {
                 code: code.into(),
                 message: message.into(),
                 http_status: None,
+                delivery_id: None,
+                posts_printed: None,
+                cause_code: None,
             },
         }
     }
@@ -100,6 +109,28 @@ impl CliError {
                 code: api_code.unwrap_or_else(|| fallback_code.to_owned()),
                 message: api_message,
                 http_status: Some(status),
+                delivery_id: None,
+                posts_printed: None,
+                cause_code: None,
+            },
+        }
+    }
+
+    /// Peek succeeded and posts were printed, but the follow-up ack failed.
+    pub fn ack_failed(delivery_id: impl Into<String>, cause: CliError) -> Self {
+        let delivery_id = delivery_id.into();
+        Self {
+            exit_code: cause.exit_code,
+            body: CliErrorBody {
+                code: "ack_failed".to_owned(),
+                message: format!(
+                    "unread posts were printed, but acknowledging delivery_id {delivery_id} failed: {}",
+                    cause.body.message
+                ),
+                http_status: cause.body.http_status,
+                delivery_id: Some(delivery_id),
+                posts_printed: Some(true),
+                cause_code: Some(cause.body.code),
             },
         }
     }

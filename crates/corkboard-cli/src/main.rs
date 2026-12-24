@@ -10,7 +10,9 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let (code, output) = corkboard_cli::run_from(std::env::args_os());
     let mut stdout = io::stdout();
-    let _ = writeln!(stdout, "{output}");
-    let _ = stdout.flush();
+    if !output.is_empty() {
+        let _ = writeln!(stdout, "{output}");
+        let _ = stdout.flush();
+    }
     ExitCode::from(u8::try_from(code).unwrap_or(1))
 }
