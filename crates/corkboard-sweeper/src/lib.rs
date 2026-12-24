@@ -12,15 +12,28 @@
 //!
 //! Hop limit and token budget are outside this crate: hop enforcement belongs
 //! on post writes, and token spend is not recorded on the task row.
+//!
+//! # Process
+//!
+//! [`run_from_env`] connects, migrates, and calls [`sweep_expired`] on
+//! [`SweeperConfig::interval`] until Ctrl-C. The first pass runs immediately,
+//! then the loop waits for the configured interval. A failed pass is logged
+//! and the loop continues. [`run_until`] is the same loop with an explicit
+//! shutdown future so tests can stop it cleanly.
 
+mod config;
 mod error;
 mod store;
 
+use std::future::Future;
 use std::time::Duration;
 
 use corkboard_core::MAX_CLAIM_ATTEMPTS;
 use sqlx::PgPool;
 
+pub use config::{
+    SWEEP_INTERVAL_ENV, SweeperConfig, interval_from_env, interval_from_vars, validate_interval,
+};
 pub use error::SweepError;
 
 /// Shortest allowed interval between sweep passes.
@@ -74,23 +87,99 @@ pub async fn sweep_expired(pool: &PgPool) -> Result<SweepReport, SweepError> {
     store::sweep_expired(pool).await
 }
 
-/// Run [`sweep_expired`] every [`DEFAULT_SWEEP_INTERVAL`] until the task is cancelled.
+/// Run [`sweep_expired`] every [`DEFAULT_SWEEP_INTERVAL`] until Ctrl-C.
 pub async fn run(pool: PgPool) -> Result<(), SweepError> {
     run_with_interval(pool, DEFAULT_SWEEP_INTERVAL).await
 }
 
-/// Run [`sweep_expired`] on `interval`. `interval` must be between 10 and 30 seconds.
+/// Run [`sweep_expired`] on `interval` until Ctrl-C.
+///
+/// `interval` must be between 10 and 30 seconds.
 pub async fn run_with_interval(pool: PgPool, interval: Duration) -> Result<(), SweepError> {
-    if interval < MIN_SWEEP_INTERVAL || interval > MAX_SWEEP_INTERVAL {
-        return Err(SweepError::InvalidInterval { interval });
+    run_until(pool, interval, shutdown_signal()).await
+}
+
+/// Run [`sweep_expired`] on `interval` until `shutdown` completes.
+///
+/// The first sweep runs immediately. Later sweeps wait `interval`. A failed
+/// sweep is logged and the loop continues. Completing `shutdown` returns
+/// `Ok(())` without starting another pass.
+pub async fn run_until<F>(pool: PgPool, interval: Duration, shutdown: F) -> Result<(), SweepError>
+where
+    F: Future<Output = ()> + Send,
+{
+    validate_interval(interval)?;
+    run_loop(
+        interval,
+        || {
+            let pool = pool.clone();
+            async move { sweep_expired(&pool).await }
+        },
+        shutdown,
+    )
+    .await
+}
+
+/// Connect, migrate, and sweep until Ctrl-C.
+pub async fn run_from_env() -> Result<(), SweepError> {
+    let config = SweeperConfig::from_env()?;
+    let pool = corkboard_db::connect(&config.database_url).await?;
+    corkboard_db::migrate(&pool)
+        .await
+        .map_err(|error| SweepError::Config(format!("apply migrations: {error}")))?;
+    eprintln!(
+        "corkboard-sweeper sweeping every {}s",
+        config.interval.as_secs()
+    );
+    run_with_interval(pool, config.interval).await
+}
+
+async fn run_loop<S, Fut, F>(
+    interval: Duration,
+    mut sweep: S,
+    shutdown: F,
+) -> Result<(), SweepError>
+where
+    S: FnMut() -> Fut,
+    Fut: Future<Output = Result<SweepReport, SweepError>>,
+    F: Future<Output = ()> + Send,
+{
+    let mut ticker = tokio::time::interval(interval);
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => {
+                eprintln!("corkboard-sweeper: shutting down");
+                return Ok(());
+            }
+            _ = ticker.tick() => {
+                if let Err(err) = sweep().await {
+                    eprintln!("corkboard-sweeper: {err}");
+                }
+            }
+        }
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("install SIGTERM handler");
+        tokio::select! {
+            _ = ctrl_c => {}
+            _ = terminate.recv() => {}
+        }
     }
 
-    let mut ticker = tokio::time::interval(interval);
-    loop {
-        ticker.tick().await;
-        if let Err(err) = sweep_expired(&pool).await {
-            eprintln!("corkboard-sweeper: {err}");
-        }
+    #[cfg(not(unix))]
+    {
+        ctrl_c.await;
     }
 }
 

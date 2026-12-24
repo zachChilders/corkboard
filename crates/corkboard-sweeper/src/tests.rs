@@ -1,16 +1,19 @@
 //! Expired-lease sweeper tests against Postgres.
 
+use std::sync::Arc;
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use corkboard_core::TaskStatus;
 use corkboard_db::{connect, migrate};
 use corkboard_tasks::{ClaimTarget, claim_task};
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 use uuid::Uuid;
 
-use super::{SweepError, retry_cap, should_fail, sweep_expired};
+use super::{SweepError, SweepReport, retry_cap, should_fail, sweep_expired};
 use crate::store::RETRY_CAP_REASON;
 
 /// Serialize database tests so one pass of `sweep_expired` cannot reopen
@@ -455,4 +458,123 @@ async fn run_rejects_interval_outside_window() {
         .await
         .expect_err("31s is above the window");
     assert!(matches!(too_long, SweepError::InvalidInterval { .. }));
+}
+
+async fn wait_for_count(counter: &AtomicUsize, expected: usize) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if counter.load(Ordering::SeqCst) >= expected {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!(
+        "sweep count did not reach {expected}, last value {}",
+        counter.load(Ordering::SeqCst)
+    );
+}
+
+#[tokio::test]
+async fn loop_runs_sweeps_on_interval_and_stops_cleanly() {
+    // `run_until` keeps the 10 to 30 second production window. The inner loop
+    // is what this test drives, so it can use a short interval and finish
+    // quickly while still proving cadence and clean shutdown.
+    let interval = Duration::from_millis(200);
+    let sweeps = Arc::new(AtomicUsize::new(0));
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+    let sweeps_for_loop = Arc::clone(&sweeps);
+
+    let handle = tokio::spawn(async move {
+        super::run_loop(
+            interval,
+            move || {
+                let sweeps = Arc::clone(&sweeps_for_loop);
+                async move {
+                    sweeps.fetch_add(1, Ordering::SeqCst);
+                    Ok(SweepReport::default())
+                }
+            },
+            async move {
+                loop {
+                    if *stop_rx.borrow() {
+                        break;
+                    }
+                    if stop_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            },
+        )
+        .await
+    });
+
+    wait_for_count(&sweeps, 1).await;
+    assert_eq!(sweeps.load(Ordering::SeqCst), 1);
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        sweeps.load(Ordering::SeqCst),
+        1,
+        "a sweep must wait for the full interval"
+    );
+
+    wait_for_count(&sweeps, 2).await;
+    assert_eq!(sweeps.load(Ordering::SeqCst), 2);
+
+    stop_tx.send(true).expect("signal shutdown");
+    handle
+        .await
+        .expect("loop task")
+        .expect("loop stops cleanly");
+    assert_eq!(sweeps.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn run_until_sweeps_expired_claim_then_stops() {
+    let Some(pool) = pool_from_env().await else {
+        eprintln!("skipping run_until_sweeps_expired_claim_then_stops: DATABASE_URL is not set");
+        return;
+    };
+    let _guard = DB_LOCK.lock().await;
+
+    let agent_id = unique_agent_id("sweep-loop");
+    insert_agent(&pool, &agent_id).await;
+    let thread_id = insert_thread(&pool, &agent_id).await;
+    let task_id = insert_open_task(&pool, thread_id).await;
+    claim_task(&pool, &agent_id, ClaimTarget::Task(task_id), Some(30))
+        .await
+        .expect("claim task");
+    expire_lease(&pool, task_id).await;
+
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+    let handle = tokio::spawn(super::run_until(
+        pool.clone(),
+        Duration::from_secs(10),
+        async move {
+            loop {
+                if *stop_rx.borrow() {
+                    break;
+                }
+                if stop_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        },
+    ));
+
+    let mut status = TaskStatus::Claimed;
+    for _ in 0..50 {
+        status = load_task(&pool, task_id).await.status;
+        if status != TaskStatus::Claimed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(status, TaskStatus::Open);
+
+    stop_tx.send(true).expect("signal shutdown");
+    handle
+        .await
+        .expect("sweeper task")
+        .expect("sweeper stops cleanly");
 }

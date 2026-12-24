@@ -48,7 +48,7 @@ When `token_budget` is set and `tokens_spent` becomes greater than that budget, 
 
 ## Sweeper
 
-The sweeper reopens claimed tasks whose `lease_until` is in the past. After 3 attempts (starting cap), it marks the task `failed` instead of reopening. Reopen clears `claimed_by` and `lease_until`.
+The sweeper reopens claimed tasks whose `lease_until` is in the past. After 3 attempts (starting cap), it marks the task `failed` instead of reopening. Reopen clears `claimed_by` and `lease_until`. The sweeper process repeats that pass every 10 to 30 seconds (`CORKBOARD_SWEEP_INTERVAL_SECS`, default 15). See [runtime.md](runtime.md).
 
 ## Outbox relay
 

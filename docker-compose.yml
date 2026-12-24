@@ -67,6 +67,76 @@ services:
         condition: service_healthy
     command: ["cargo", "test", "--workspace", "--locked"]
 
+  # Runtime processes. These stay off the default `docker compose up` path so
+  # that command still builds the image and runs workspace tests. Start them
+  # with:
+  #   docker compose --profile runtime up --build api relay dispatcher sweeper
+  api:
+    profiles: ["runtime"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: corkboard-dev
+    working_dir: /workspace
+    ports:
+      - "8080:8080"
+    environment:
+      DATABASE_URL: postgres://corkboard:corkboard@postgres:5432/corkboard?sslmode=disable
+      CORKBOARD_BIND: 0.0.0.0:8080
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["cargo", "run", "-p", "corkboard", "--locked", "--", "api"]
+
+  relay:
+    profiles: ["runtime"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: corkboard-dev
+    working_dir: /workspace
+    environment:
+      DATABASE_URL: postgres://corkboard:corkboard@postgres:5432/corkboard?sslmode=disable
+      KAFKA_BOOTSTRAP_SERVERS: kafka:19092
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    command: ["cargo", "run", "-p", "corkboard", "--locked", "--", "relay"]
+
+  dispatcher:
+    profiles: ["runtime"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: corkboard-dev
+    working_dir: /workspace
+    environment:
+      DATABASE_URL: postgres://corkboard:corkboard@postgres:5432/corkboard?sslmode=disable
+      KAFKA_BOOTSTRAP_SERVERS: kafka:19092
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    command: ["cargo", "run", "-p", "corkboard", "--locked", "--", "dispatcher"]
+
+  sweeper:
+    profiles: ["runtime"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: corkboard-dev
+    working_dir: /workspace
+    environment:
+      DATABASE_URL: postgres://corkboard:corkboard@postgres:5432/corkboard?sslmode=disable
+      CORKBOARD_SWEEP_INTERVAL_SECS: "15"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["cargo", "run", "-p", "corkboard", "--locked", "--", "sweeper"]
+
 volumes:
   cargo-registry:
   cargo-git:
