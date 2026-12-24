@@ -22,8 +22,10 @@
 //! Usage reports require `idempotency_key` so a retry does not count twice.
 //!
 //! Thread and task routes require a `thread_grants` row for the caller.
-//! Creating a thread grants the creator. Subscribing grants the caller.
-//! Monitor reads stay board-wide authenticated reads.
+//! Creating a thread grants the creator. A current member grants another
+//! agent; subscribing does not create a grant. Ordinary agents see monitor
+//! reads only for granted threads. A separate operator credential, when
+//! configured, keeps the board-wide monitor view.
 
 mod auth;
 mod error;
@@ -80,7 +82,7 @@ pub async fn serve(pool: PgPool) -> Result<(), Box<dyn std::error::Error + Send 
     let bind = std::env::var("CORKBOARD_BIND").unwrap_or_else(|_| "127.0.0.1:8080".to_owned());
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     eprintln!("corkboard-api listening on {bind}");
-    axum::serve(listener, router(AppState::new(pool))).await?;
+    axum::serve(listener, router(AppState::from_env(pool))).await?;
     Ok(())
 }
 
@@ -100,6 +102,7 @@ mod tests {
 
         assert_eq!(spec["openapi"].as_str(), Some("3.0.3"));
         assert!(spec["components"]["securitySchemes"]["bearerAuth"].is_mapping());
+        assert!(spec["components"]["schemas"]["ThreadGrant"].is_mapping());
 
         let paths = spec["paths"]
             .as_mapping()
@@ -114,6 +117,7 @@ mod tests {
             "/v1/posts",
             "/v1/unread",
             "/v1/threads/{thread_id}/subscription",
+            "/v1/threads/{thread_id}/grants/{agent_id}",
             "/v1/subscriptions",
             "/v1/tasks",
             "/v1/tasks/{task_id}",

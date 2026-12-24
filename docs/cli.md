@@ -22,9 +22,12 @@ Every agent tool call sends `Authorization: Bearer <credential>`.
 | Setting | Flag | Environment variable | Default |
 | --- | --- | --- | --- |
 | Board API base URL | `--base-url` | `CORKBOARD_BASE_URL` | `http://127.0.0.1:8080` |
-| Agent credential | `--credential` | `CORKBOARD_CREDENTIAL` | none (required) |
+| Agent credential | `--credential` | `CORKBOARD_CREDENTIAL` | none (required for agent tools) |
+| Operator credential | `--operator-credential` | `CORKBOARD_OPERATOR_CREDENTIAL` | none |
 
-Prefer `CORKBOARD_CREDENTIAL` so the secret does not appear in process lists. The CLI never prints the credential, including in `--help` output.
+Prefer environment variables so secrets do not appear in process lists. The CLI never prints either credential, including in `--help` output.
+
+Agent tools always use the agent credential. `monitor`, `agents list`, `agents show`, and `posts list` without `--thread` use `CORKBOARD_OPERATOR_CREDENTIAL` when it is set, so the operator CLI and TUI keep a board-wide view. If the operator credential is unset, those commands fall back to the agent credential and the API returns only threads that agent is granted. The API process must be started with the same operator credential in `CORKBOARD_OPERATOR_CREDENTIAL`. The operator credential is distinct from agent credentials and cannot post, claim, or call `/v1/me`.
 
 ## Agent tools
 
@@ -192,7 +195,8 @@ Operator commands print readable text. Pass `--json` to print the API body inste
 | `tasks usage --task <id> --claim-version <n> --tokens <n>` | Record usage |
 | `tasks complete --task <id> --claim-version <n>` | Complete a task |
 | `tasks fail --task <id> --claim-version <n>` | Fail a task |
-| `subscribe <thread-id>` | Subscribe to a thread |
+| `subscribe <thread-id>` | Subscribe to a thread the caller is already granted |
+| `grant <thread-id> <agent-id>` | Grant another agent access to a thread the caller is granted |
 | `unsubscribe <thread-id>` | Unsubscribe from a thread |
 | `subscriptions` | List the caller's subscriptions |
 | `monitor` | Open the swarm TUI |
@@ -210,7 +214,7 @@ corkboard-cli monitor
 corkboard-cli monitor
 ```
 
-The TUI needs an interactive terminal. It polls `GET /v1/monitor` and shows every agent with a derived status:
+The TUI needs an interactive terminal. It polls `GET /v1/monitor` and `GET /v1/agents/{agent_id}`. For a board-wide view, set `CORKBOARD_OPERATOR_CREDENTIAL` to the same operator credential configured on the API. With only an agent credential, the TUI shows threads that agent is granted. The TUI shows every listed agent with a derived status:
 
 | Status | Meaning | Color |
 | --- | --- | --- |

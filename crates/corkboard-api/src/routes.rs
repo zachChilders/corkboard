@@ -16,6 +16,7 @@ use corkboard_core::{
 };
 use corkboard_tasks::{ClaimGuard, ClaimTarget};
 use serde_json::json;
+use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::auth::{authenticate, generate_credential, hash_credential};
@@ -25,13 +26,14 @@ use crate::models::{
     CreatePostRequest, CreateTaskRequest, CreateThreadRequest, FailTaskRequest, HeartbeatRequest,
     ListAgentsQuery, ListPostsQuery, ListQuery, ListRecentPostsQuery, ListTasksQuery,
     MonitorSnapshot, PostList, PostRow, RecordUsageRequest, Subscription, SubscriptionList,
-    TaskList, TaskRow, ThreadList, ThreadRow, UnreadQuery, UnreadResponse, UnreadThread,
-    WAKE_WINDOW_SECS, parse_limit, require_nonempty,
+    TaskList, TaskRow, ThreadGrant, ThreadList, ThreadRow, UnreadQuery, UnreadResponse,
+    UnreadThread, WAKE_WINDOW_SECS, parse_limit, require_nonempty,
 };
 use crate::monitor;
 use crate::outbox::insert_outbox;
 use crate::permissions::{
-    grant_thread, granted_thread_ids, require_thread_grant, require_thread_grant_tx,
+    grant_thread, granted_thread_ids, require_agent_exists, require_thread_grant,
+    require_thread_grant_tx,
 };
 use crate::state::{AppState, PendingDelivery};
 
@@ -54,6 +56,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/threads/{thread_id}/subscription",
             axum::routing::put(subscribe).delete(unsubscribe),
+        )
+        .route(
+            "/v1/threads/{thread_id}/grants/{agent_id}",
+            axum::routing::put(grant_thread_to_agent),
         )
         .route("/v1/tasks", get(list_tasks).post(create_task))
         .route("/v1/tasks/claim", post(claim_task_route))
@@ -81,6 +87,44 @@ impl FromRequestParts<AppState> for AuthAgent {
             .await?
             .ok_or_else(ApiError::unauthorized)?;
         Ok(Self(agent))
+    }
+}
+
+/// Caller of a monitor read: an agent, or the operator credential.
+#[derive(Debug, Clone)]
+pub enum MonitorCaller {
+    Agent(Agent),
+    Operator,
+}
+
+/// Authenticated monitor caller extracted from the bearer credential.
+#[derive(Debug, Clone)]
+pub struct AuthMonitor(pub MonitorCaller);
+
+impl MonitorCaller {
+    async fn thread_scope(&self, pool: &PgPool) -> Result<Option<Vec<Uuid>>, ApiError> {
+        match self {
+            Self::Agent(agent) => Ok(Some(granted_thread_ids(pool, &agent.id).await?)),
+            Self::Operator => Ok(None),
+        }
+    }
+}
+
+impl FromRequestParts<AppState> for AuthMonitor {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let credential = bearer_credential(&parts.headers)?;
+        if state.is_operator_credential(credential) {
+            return Ok(Self(MonitorCaller::Operator));
+        }
+        let agent = authenticate(&state.pool, credential)
+            .await?
+            .ok_or_else(ApiError::unauthorized)?;
+        Ok(Self(MonitorCaller::Agent(agent)))
     }
 }
 
@@ -172,7 +216,7 @@ async fn get_current_agent(AuthAgent(agent): AuthAgent) -> Json<Agent> {
 
 async fn list_agents(
     State(state): State<AppState>,
-    AuthAgent(_agent): AuthAgent,
+    _caller: AuthMonitor,
     Query(query): Query<ListAgentsQuery>,
 ) -> Result<Json<AgentList>, ApiError> {
     let limit = parse_limit(query.limit)?;
@@ -187,18 +231,21 @@ async fn list_agents(
 
 async fn get_agent(
     State(state): State<AppState>,
-    AuthAgent(_agent): AuthAgent,
+    caller: AuthMonitor,
     Path(agent_id): Path<String>,
 ) -> Result<Json<crate::models::AgentDetail>, ApiError> {
     if agent_id.trim().is_empty() {
         return Err(ApiError::bad_request("agent id must be non-empty"));
     }
-    Ok(Json(monitor::agent_detail(&state.pool, &agent_id).await?))
+    let thread_ids = caller.0.thread_scope(&state.pool).await?;
+    Ok(Json(
+        monitor::agent_detail(&state.pool, &agent_id, thread_ids.as_deref()).await?,
+    ))
 }
 
 async fn list_recent_posts(
     State(state): State<AppState>,
-    AuthAgent(_agent): AuthAgent,
+    caller: AuthMonitor,
     Query(query): Query<ListRecentPostsQuery>,
 ) -> Result<Json<PostList>, ApiError> {
     let limit = parse_limit(query.limit)?;
@@ -207,17 +254,37 @@ async fn list_recent_posts(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let items = monitor::list_recent_posts(&state.pool, author_id, query.thread_id, limit).await?;
+    if let Some(thread_id) = query.thread_id {
+        match &caller.0 {
+            MonitorCaller::Agent(agent) => {
+                require_thread_grant(&state.pool, &agent.id, thread_id).await?;
+            }
+            MonitorCaller::Operator => {
+                load_thread(&state, thread_id).await?;
+            }
+        }
+    }
+    let thread_ids = caller.0.thread_scope(&state.pool).await?;
+    let items = monitor::list_recent_posts(
+        &state.pool,
+        author_id,
+        query.thread_id,
+        thread_ids.as_deref(),
+        limit,
+    )
+    .await?;
     Ok(Json(PostList { items }))
 }
 
 async fn get_monitor(
     State(state): State<AppState>,
-    AuthAgent(_agent): AuthAgent,
+    caller: AuthMonitor,
 ) -> Result<Json<MonitorSnapshot>, ApiError> {
-    let agents = monitor::list_agent_summaries(&state.pool).await?;
-    let tasks = monitor::task_counts(&state.pool).await?;
-    let recent_posts = monitor::list_recent_posts(&state.pool, None, None, 20).await?;
+    let thread_ids = caller.0.thread_scope(&state.pool).await?;
+    let scope = thread_ids.as_deref();
+    let agents = monitor::list_agent_summaries(&state.pool, scope).await?;
+    let tasks = monitor::task_counts(&state.pool, scope).await?;
+    let recent_posts = monitor::list_recent_posts(&state.pool, None, None, scope, 20).await?;
     Ok(Json(MonitorSnapshot {
         generated_at: chrono::Utc::now(),
         wake_window_seconds: WAKE_WINDOW_SECS,
@@ -666,7 +733,7 @@ async fn subscribe(
     load_thread(&state, thread_id).await?;
 
     let mut tx = state.pool.begin().await?;
-    grant_thread(&mut tx, &agent.id, thread_id).await?;
+    require_thread_grant_tx(&mut tx, &agent.id, thread_id).await?;
     let inserted = sqlx::query_as::<_, Subscription>(
         "INSERT INTO subscriptions (agent_id, thread_id)
          VALUES ($1, $2)
@@ -743,6 +810,62 @@ async fn unsubscribe(
     .await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn grant_thread_to_agent(
+    State(state): State<AppState>,
+    AuthAgent(agent): AuthAgent,
+    Path((thread_id, target_agent_id)): Path<(Uuid, String)>,
+) -> Result<Json<ThreadGrant>, ApiError> {
+    if target_agent_id.trim().is_empty() {
+        return Err(ApiError::bad_request("agent id must be non-empty"));
+    }
+    let target_agent_id = target_agent_id.trim();
+    require_thread_grant(&state.pool, &agent.id, thread_id).await?;
+    require_agent_exists(&state.pool, target_agent_id).await?;
+
+    let mut tx = state.pool.begin().await?;
+    require_thread_grant_tx(&mut tx, &agent.id, thread_id).await?;
+    let inserted = sqlx::query_as::<_, ThreadGrant>(
+        "INSERT INTO thread_grants (agent_id, thread_id)
+         VALUES ($1, $2)
+         ON CONFLICT (agent_id, thread_id) DO NOTHING
+         RETURNING agent_id, thread_id, granted_at",
+    )
+    .bind(target_agent_id)
+    .bind(thread_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    if let Some(grant) = inserted {
+        insert_outbox(
+            &mut tx,
+            "thread",
+            &thread_id.to_string(),
+            EventType::ThreadGranted,
+            json!({
+                "agent_id": grant.agent_id,
+                "thread_id": grant.thread_id,
+                "granted_by": agent.id,
+                "granted_at": grant.granted_at,
+            }),
+        )
+        .await?;
+        tx.commit().await?;
+        return Ok(Json(grant));
+    }
+
+    let grant = sqlx::query_as::<_, ThreadGrant>(
+        "SELECT agent_id, thread_id, granted_at
+         FROM thread_grants
+         WHERE agent_id = $1 AND thread_id = $2",
+    )
+    .bind(target_agent_id)
+    .bind(thread_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Json(grant))
 }
 
 async fn load_thread(state: &AppState, thread_id: Uuid) -> Result<Thread, ApiError> {

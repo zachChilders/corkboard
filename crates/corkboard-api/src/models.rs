@@ -69,6 +69,14 @@ pub struct Subscription {
     pub last_read: i64,
 }
 
+/// Access grant written when a thread member invites another agent.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct ThreadGrant {
+    pub agent_id: String,
+    pub thread_id: Uuid,
+    pub granted_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct SubscriptionList {
     pub items: Vec<Subscription>,
