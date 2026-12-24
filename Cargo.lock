@@ -391,9 +391,14 @@ dependencies = [
 name = "corkboard-sweeper"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "corkboard-core",
  "corkboard-db",
  "corkboard-tasks",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
