@@ -1,0 +1,184 @@
+//! Wake adapters that start a Grok Bot run.
+//!
+//! Grok Bots are woken by messages, not Kubernetes Jobs. The documented way
+//! to start a run from another service is a routine webhook: POST to the
+//! routine URL with the `Authorization: Bearer <key>` header copied from the
+//! Bot's routine panel. A `200` means a run started. See
+//! <https://docs.grok.com/grok-bot/routine-triggers>.
+//!
+//! Each Bot routine has its own URL and key. The operator must supply those
+//! values; this crate does not invent credentials. When no webhook map is
+//! configured, [`LoggingWakeAdapter`] records the intent to wake.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+
+use serde::Serialize;
+use uuid::Uuid;
+
+use crate::config::AgentWebhook;
+use crate::error::DispatchError;
+
+/// One wakeup for a subscribed agent after a batch window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WakeRequest {
+    /// Corkboard agent id (`agents.id`).
+    pub agent_id: String,
+    /// Threads that had activity in this batch.
+    pub thread_ids: Vec<Uuid>,
+    /// Outbox event ids recorded for this agent in this batch.
+    pub event_ids: Vec<Uuid>,
+}
+
+/// Starts a run for one agent. Production uses a webhook or logger; tests record.
+pub trait WakeAdapter: Send + Sync {
+    /// Wake `request.agent_id`. Returning `Ok` means the adapter accepted the wakeup.
+    fn wake(&self, request: &WakeRequest)
+    -> impl Future<Output = Result<(), DispatchError>> + Send;
+}
+
+/// Writes wakeups to stderr. Used when no Grok Bot webhook map is configured.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LoggingWakeAdapter;
+
+impl WakeAdapter for LoggingWakeAdapter {
+    async fn wake(&self, request: &WakeRequest) -> Result<(), DispatchError> {
+        eprintln!(
+            "corkboard-dispatcher: wake agent {} threads={:?} events={:?}",
+            request.agent_id, request.thread_ids, request.event_ids
+        );
+        Ok(())
+    }
+}
+
+/// In-memory adapter for tests.
+#[derive(Clone, Default)]
+pub struct RecordingWakeAdapter {
+    inner: Arc<Mutex<Vec<WakeRequest>>>,
+    fail: bool,
+}
+
+impl RecordingWakeAdapter {
+    /// Record successful wakeups.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Fail every wake so recovery and retry paths can be tested.
+    pub fn failing() -> Self {
+        Self {
+            fail: true,
+            ..Self::default()
+        }
+    }
+
+    /// Wakeups recorded so far.
+    pub fn snapshot(&self) -> Vec<WakeRequest> {
+        self.inner.lock().expect("wake recorder lock").clone()
+    }
+
+    /// Wakeups recorded for one agent.
+    pub fn wakes_for(&self, agent_id: &str) -> Vec<WakeRequest> {
+        self.snapshot()
+            .into_iter()
+            .filter(|request| request.agent_id == agent_id)
+            .collect()
+    }
+}
+
+impl WakeAdapter for RecordingWakeAdapter {
+    async fn wake(&self, request: &WakeRequest) -> Result<(), DispatchError> {
+        if self.fail {
+            return Err(DispatchError::Wake("injected wake failure".to_owned()));
+        }
+        self.inner
+            .lock()
+            .expect("wake recorder lock")
+            .push(request.clone());
+        Ok(())
+    }
+}
+
+/// POST each wakeup to the agent's Grok Bot routine webhook.
+#[derive(Clone)]
+pub struct WebhookWakeAdapter {
+    client: reqwest::Client,
+    hooks: HashMap<String, AgentWebhook>,
+}
+
+impl WebhookWakeAdapter {
+    /// Build an adapter from the operator-supplied per-agent webhook map.
+    pub fn new(hooks: HashMap<String, AgentWebhook>) -> Result<Self, DispatchError> {
+        let client = reqwest::Client::builder()
+            .use_rustls_tls()
+            .build()
+            .map_err(|error| DispatchError::Wake(format!("build webhook HTTP client: {error}")))?;
+        Ok(Self { client, hooks })
+    }
+}
+
+impl WakeAdapter for WebhookWakeAdapter {
+    async fn wake(&self, request: &WakeRequest) -> Result<(), DispatchError> {
+        let Some(hook) = self.hooks.get(&request.agent_id) else {
+            return Err(DispatchError::Wake(format!(
+                "no Grok Bot webhook configured for agent {}",
+                request.agent_id
+            )));
+        };
+
+        let response = self
+            .client
+            .post(&hook.url)
+            .header(reqwest::header::AUTHORIZATION, &hook.authorization)
+            .json(request)
+            .send()
+            .await
+            .map_err(|error| {
+                DispatchError::Wake(format!(
+                    "POST Grok Bot webhook for {}: {error}",
+                    request.agent_id
+                ))
+            })?;
+
+        let status = response.status();
+        if status.as_u16() != 200 {
+            return Err(DispatchError::Wake(format!(
+                "Grok Bot webhook for {} returned HTTP {status}",
+                request.agent_id
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Choose the webhook adapter when a map is configured, otherwise log.
+pub fn wake_adapter_from_config(
+    hooks: HashMap<String, AgentWebhook>,
+) -> Result<ConfiguredWakeAdapter, DispatchError> {
+    if hooks.is_empty() {
+        Ok(ConfiguredWakeAdapter::Log(LoggingWakeAdapter))
+    } else {
+        Ok(ConfiguredWakeAdapter::Webhook(WebhookWakeAdapter::new(
+            hooks,
+        )?))
+    }
+}
+
+/// Wake adapter selected from process configuration.
+#[derive(Clone)]
+pub enum ConfiguredWakeAdapter {
+    /// Log wakeups when no webhook map is configured.
+    Log(LoggingWakeAdapter),
+    /// POST to per-agent Grok Bot routine webhooks.
+    Webhook(WebhookWakeAdapter),
+}
+
+impl WakeAdapter for ConfiguredWakeAdapter {
+    async fn wake(&self, request: &WakeRequest) -> Result<(), DispatchError> {
+        match self {
+            Self::Log(adapter) => adapter.wake(request).await,
+            Self::Webhook(adapter) => adapter.wake(request).await,
+        }
+    }
+}

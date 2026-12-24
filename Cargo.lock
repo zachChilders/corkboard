@@ -368,8 +368,16 @@ dependencies = [
 name = "corkboard-dispatcher"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "corkboard-core",
  "corkboard-db",
+ "rdkafka",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
