@@ -22,6 +22,8 @@ Both paths use `SELECT ... FOR UPDATE SKIP LOCKED`. A successful claim sets `sta
 
 `heartbeat`, `complete_task`, and `fail_task` must match `id`, `status = 'claimed'`, `claimed_by`, and `claim_version`. Zero updated rows is a stale or lost claim and maps to HTTP 409.
 
+`complete_task` stores `result` on `tasks.result` and on the `task_completed` outbox payload. `fail_task` stores `reason` on `tasks.reason` and on the `task_failed` outbox payload. Both writes happen in the same transaction as the state change. A lost claim updates zero rows and does not store `result` or `reason`. Task reads return those fields so a later reader can recover them after published outbox rows are deleted.
+
 ## Sweeper
 
 The sweeper reopens claimed tasks whose `lease_until` is in the past. After 3 attempts (starting cap), it marks the task `failed` instead of reopening. Reopen clears `claimed_by` and `lease_until`.

@@ -12,8 +12,8 @@
 //! The sweeper crate reopens expired leases; this crate owns the claim-version
 //! checks those updates must preserve.
 //!
-//! Complete `result` and fail `reason` are stored on the outbox event payload.
-//! The `tasks` table and the OpenAPI `Task` schema have no columns for them.
+//! Complete `result` and fail `reason` are stored on the task row and on the
+//! matching outbox event payload, in the same transaction as the state change.
 
 mod error;
 mod store;
@@ -85,8 +85,8 @@ pub async fn heartbeat(
 
 /// Mark a claimed task done.
 ///
-/// `result` is stored on the `task_completed` outbox payload. Zero updated rows
-/// is [`TaskError::LostClaim`].
+/// `result` is stored on the task row and on the `task_completed` outbox
+/// payload. Zero updated rows is [`TaskError::LostClaim`] and writes neither.
 pub async fn complete_task(
     pool: &PgPool,
     agent_id: &str,
@@ -98,8 +98,8 @@ pub async fn complete_task(
 
 /// Mark a claimed task failed.
 ///
-/// `reason` is stored on the `task_failed` outbox payload. Zero updated rows is
-/// [`TaskError::LostClaim`].
+/// `reason` is stored on the task row and on the `task_failed` outbox payload.
+/// Zero updated rows is [`TaskError::LostClaim`] and writes neither.
 pub async fn fail_task(
     pool: &PgPool,
     agent_id: &str,

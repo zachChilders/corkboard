@@ -48,6 +48,10 @@ pub struct Task {
     pub lease_until: Option<DateTime<Utc>>,
     pub attempts: i32,
     pub token_budget: Option<i32>,
+    /// Completion result from `complete_task`. `None` until the task is done.
+    pub result: Option<Value>,
+    /// Failure reason from `fail_task`. `None` until the task is failed.
+    pub reason: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

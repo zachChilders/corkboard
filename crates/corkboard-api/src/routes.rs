@@ -599,7 +599,7 @@ async fn load_thread(state: &AppState, thread_id: Uuid) -> Result<Thread, ApiErr
 }
 
 const TASK_COLUMNS: &str = "id, thread_id, status, spec, claimed_by, claim_version, \
-     lease_until, attempts, token_budget, created_at, updated_at";
+     lease_until, attempts, token_budget, result, reason, created_at, updated_at";
 
 async fn list_tasks(
     State(state): State<AppState>,
