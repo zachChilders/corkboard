@@ -6,7 +6,10 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::{ClaimGuard, ClaimTarget, TaskError, claim_task, complete_task, fail_task, heartbeat};
+use super::{
+    ClaimGuard, ClaimTarget, TaskError, claim_task, complete_task, fail_task, heartbeat,
+    record_usage,
+};
 
 #[derive(Debug)]
 struct StoredTask {
@@ -571,6 +574,125 @@ async fn completed_result_and_failed_reason_are_readable_from_the_task() {
     assert_eq!(stored_failed.status, TaskStatus::Failed);
     assert_eq!(stored_failed.reason.as_deref(), Some("dependency missing"));
     assert_eq!(stored_failed.result, None);
+}
+
+async fn insert_open_task_with_budget(
+    pool: &PgPool,
+    thread_id: Uuid,
+    token_budget: Option<i32>,
+) -> Uuid {
+    let task_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO tasks (id, thread_id, spec, token_budget) VALUES ($1, $2, $3, $4)")
+        .bind(task_id)
+        .bind(thread_id)
+        .bind(json!({"goal": "spend tokens"}))
+        .bind(token_budget)
+        .execute(pool)
+        .await
+        .expect("insert open task with budget");
+    task_id
+}
+
+#[tokio::test]
+async fn record_usage_increments_tokens_spent() {
+    let Some(pool) = pool_from_env().await else {
+        eprintln!("skipping record_usage_increments_tokens_spent: DATABASE_URL is not set");
+        return;
+    };
+
+    let agent = unique_agent_id("agent-usage");
+    insert_agent(&pool, &agent).await;
+    let thread_id = insert_thread(&pool, &agent).await;
+    let task_id = insert_open_task_with_budget(&pool, thread_id, Some(50)).await;
+    let claimed = claim_task(&pool, &agent, ClaimTarget::Task(task_id), None)
+        .await
+        .expect("claim");
+    assert_eq!(claimed.tokens_spent, 0);
+
+    let recorded = record_usage(&pool, &agent, guard(&claimed), 12)
+        .await
+        .expect("record usage");
+    assert_eq!(recorded.status, TaskStatus::Claimed);
+    assert_eq!(recorded.tokens_spent, 12);
+    assert_eq!(recorded.token_budget, Some(50));
+}
+
+#[tokio::test]
+async fn record_usage_fails_task_that_exceeds_token_budget() {
+    let Some(pool) = pool_from_env().await else {
+        eprintln!(
+            "skipping record_usage_fails_task_that_exceeds_token_budget: DATABASE_URL is not set"
+        );
+        return;
+    };
+
+    let agent = unique_agent_id("agent-budget");
+    insert_agent(&pool, &agent).await;
+    let thread_id = insert_thread(&pool, &agent).await;
+    let task_id = insert_open_task_with_budget(&pool, thread_id, Some(10)).await;
+    let claimed = claim_task(&pool, &agent, ClaimTarget::Task(task_id), None)
+        .await
+        .expect("claim");
+
+    let at_budget = record_usage(&pool, &agent, guard(&claimed), 10)
+        .await
+        .expect("spend exactly the budget");
+    assert_eq!(at_budget.status, TaskStatus::Claimed);
+    assert_eq!(at_budget.tokens_spent, 10);
+
+    let exceeded = record_usage(&pool, &agent, guard(&claimed), 1)
+        .await
+        .expect("exceeding the budget still records usage");
+    assert_eq!(exceeded.status, TaskStatus::Failed);
+    assert_eq!(exceeded.tokens_spent, 11);
+    assert_eq!(
+        exceeded.reason.as_deref(),
+        Some(corkboard_core::TOKEN_BUDGET_EXCEEDED_REASON)
+    );
+
+    let lost = heartbeat(&pool, &agent, guard(&claimed), None)
+        .await
+        .expect_err("failed task no longer holds the claim");
+    assert!(lost.is_lost_claim(), "got {lost:?}");
+
+    let payloads = outbox_payloads(&pool, task_id, "task_failed").await;
+    assert_eq!(payloads.len(), 1);
+    assert_eq!(
+        payloads[0]["reason"],
+        corkboard_core::TOKEN_BUDGET_EXCEEDED_REASON
+    );
+}
+
+#[tokio::test]
+async fn null_token_budget_records_usage_and_keeps_the_claim() {
+    let Some(pool) = pool_from_env().await else {
+        eprintln!(
+            "skipping null_token_budget_records_usage_and_keeps_the_claim: DATABASE_URL is not set"
+        );
+        return;
+    };
+
+    let agent = unique_agent_id("agent-null-budget");
+    insert_agent(&pool, &agent).await;
+    let thread_id = insert_thread(&pool, &agent).await;
+    let task_id = insert_open_task_with_budget(&pool, thread_id, None).await;
+    let claimed = claim_task(&pool, &agent, ClaimTarget::Task(task_id), None)
+        .await
+        .expect("claim");
+    assert_eq!(claimed.token_budget, None);
+
+    let recorded = record_usage(&pool, &agent, guard(&claimed), 1_000)
+        .await
+        .expect("null budget still records usage");
+    assert_eq!(recorded.status, TaskStatus::Claimed);
+    assert_eq!(recorded.tokens_spent, 1_000);
+    assert_eq!(recorded.token_budget, None);
+
+    let beat = heartbeat(&pool, &agent, guard(&claimed), None)
+        .await
+        .expect("null budget claim remains valid");
+    assert_eq!(beat.status, TaskStatus::Claimed);
+    assert_eq!(beat.tokens_spent, 1_000);
 }
 
 #[test]

@@ -12,7 +12,7 @@ pub mod threads;
 
 pub use agents::{Agent, AgentId};
 pub use events::{EventType, OutboxEvent};
-pub use posts::{Post, PostId, PostKind};
+pub use posts::{Post, PostId, PostKind, hop_limit_reached, next_hop_count};
 pub use tasks::{ClaimVersion, Task, TaskId, TaskStatus};
 pub use threads::{Thread, ThreadId};
 
@@ -20,6 +20,16 @@ pub use threads::{Thread, ThreadId};
 ///
 /// Starting value from the project plan. The sweeper owns enforcement.
 pub const MAX_CLAIM_ATTEMPTS: i32 = 3;
+
+/// Maximum `posts.hop_count` allowed on a thread.
+///
+/// A post may be written with `hop_count` in `0 .. MAX_HOP_LIMIT`. A write
+/// whose hop count would be `MAX_HOP_LIMIT` or higher is rejected. The board
+/// API owns enforcement when a post is inserted.
+pub const MAX_HOP_LIMIT: i32 = 32;
+
+/// Reason stored on `tasks.reason` when recorded usage exceeds `token_budget`.
+pub const TOKEN_BUDGET_EXCEEDED_REASON: &str = "token budget exceeded";
 
 /// Default lease granted by `claim_task` and extended by `heartbeat`.
 pub const DEFAULT_LEASE_SECS: i64 = 60;
@@ -41,5 +51,10 @@ mod tests {
     #[test]
     fn retry_cap_matches_plan() {
         assert_eq!(MAX_CLAIM_ATTEMPTS, 3);
+    }
+
+    #[test]
+    fn hop_limit_matches_plan() {
+        assert_eq!(MAX_HOP_LIMIT, 32);
     }
 }

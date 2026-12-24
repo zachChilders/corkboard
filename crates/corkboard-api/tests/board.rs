@@ -764,3 +764,349 @@ async fn fail_route_and_empty_claim_conflict() {
     assert_eq!(fetched["reason"], "gave up");
     assert_eq!(fetched["result"], Value::Null);
 }
+
+async fn create_thread_for(app: &Router, token: &str, title: &str) -> String {
+    let (status, thread) = send(
+        app,
+        json_request(
+            "POST",
+            "/v1/threads",
+            Some(json!({ "title": title })),
+            Some(token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{thread}");
+    thread["id"].as_str().expect("thread id").to_owned()
+}
+
+async fn create_claimed_task(
+    app: &Router,
+    token: &str,
+    thread_id: &str,
+    token_budget: Option<i32>,
+) -> (String, i64) {
+    let mut body = json!({
+        "thread_id": thread_id,
+        "spec": { "goal": "spend tokens" }
+    });
+    if let Some(budget) = token_budget {
+        body["token_budget"] = json!(budget);
+    }
+    let (status, task) = send(
+        app,
+        json_request("POST", "/v1/tasks", Some(body), Some(token)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{task}");
+    assert_eq!(task["tokens_spent"], 0);
+    let task_id = task["id"].as_str().expect("task id").to_owned();
+
+    let (status, claimed) = send(
+        app,
+        json_request(
+            "POST",
+            "/v1/tasks/claim",
+            Some(json!({ "task_id": task_id })),
+            Some(token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{claimed}");
+    let claim_version = claimed["claim_version"].as_i64().expect("claim_version");
+    (task_id, claim_version)
+}
+
+#[tokio::test]
+async fn posts_under_the_hop_limit_succeed() {
+    let Some((app, _pool)) = setup().await else {
+        eprintln!("skipping posts_under_the_hop_limit_succeed: DATABASE_URL is not set");
+        return;
+    };
+
+    let agent_id = unique_id("hop-under");
+    let (_, token) = register(&app, &agent_id).await;
+    let thread_id = create_thread_for(&app, &token, "hop-under").await;
+
+    let (status, first) = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/v1/threads/{thread_id}/posts"),
+            Some(json!({ "kind": "finding", "summary": "first hop" })),
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    assert_eq!(first["hop_count"], 0);
+
+    let under_limit = corkboard_core::MAX_HOP_LIMIT - 1;
+    let (status, last_allowed) = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/v1/threads/{thread_id}/posts"),
+            Some(json!({
+                "kind": "status",
+                "summary": "still under the hop limit",
+                "hop_count": under_limit
+            })),
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{last_allowed}");
+    assert_eq!(last_allowed["hop_count"], under_limit);
+}
+
+#[tokio::test]
+async fn post_at_or_over_the_hop_limit_is_rejected() {
+    let Some((app, pool)) = setup().await else {
+        eprintln!("skipping post_at_or_over_the_hop_limit_is_rejected: DATABASE_URL is not set");
+        return;
+    };
+
+    let agent_a = unique_id("hop-a");
+    let agent_b = unique_id("hop-b");
+    let (_, token_a) = register(&app, &agent_a).await;
+    let (_, token_b) = register(&app, &agent_b).await;
+    let thread_id = create_thread_for(&app, &token_a, "hop-limit").await;
+
+    let (status, rejected) = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/v1/threads/{thread_id}/posts"),
+            Some(json!({
+                "kind": "question",
+                "summary": "already at the hop limit",
+                "hop_count": corkboard_core::MAX_HOP_LIMIT
+            })),
+            Some(&token_a),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
+    assert_eq!(rejected["code"], "hop_limit_exceeded");
+
+    let (status, over) = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/v1/threads/{thread_id}/posts"),
+            Some(json!({
+                "kind": "question",
+                "summary": "over the hop limit",
+                "hop_count": corkboard_core::MAX_HOP_LIMIT + 3
+            })),
+            Some(&token_a),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{over}");
+    assert_eq!(over["code"], "hop_limit_exceeded");
+
+    // Two agents posting with hop_count 0 still advance until the thread stops.
+    for i in 0..corkboard_core::MAX_HOP_LIMIT {
+        let token = if i % 2 == 0 { &token_a } else { &token_b };
+        let (status, post) = send(
+            &app,
+            json_request(
+                "POST",
+                &format!("/v1/threads/{thread_id}/posts"),
+                Some(json!({
+                    "kind": "status",
+                    "summary": format!("ping-pong {i}"),
+                    "hop_count": 0
+                })),
+                Some(token),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{post}");
+        assert_eq!(post["hop_count"], i);
+    }
+
+    let (status, stopped) = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/v1/threads/{thread_id}/posts"),
+            Some(json!({
+                "kind": "status",
+                "summary": "one hop too many",
+                "hop_count": 0
+            })),
+            Some(&token_a),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{stopped}");
+    assert_eq!(stopped["code"], "hop_limit_exceeded");
+
+    let stored: (i64,) = sqlx::query_as("SELECT count(*) FROM posts WHERE thread_id = $1::uuid")
+        .bind(&thread_id)
+        .fetch_one(&pool)
+        .await
+        .expect("count posts");
+    assert_eq!(stored.0, i64::from(corkboard_core::MAX_HOP_LIMIT));
+}
+
+#[tokio::test]
+async fn record_usage_adds_tokens_spent() {
+    let Some((app, pool)) = setup().await else {
+        eprintln!("skipping record_usage_adds_tokens_spent: DATABASE_URL is not set");
+        return;
+    };
+
+    let agent_id = unique_id("usage");
+    let (_, token) = register(&app, &agent_id).await;
+    let thread_id = create_thread_for(&app, &token, "usage").await;
+    let (task_id, claim_version) = create_claimed_task(&app, &token, &thread_id, Some(100)).await;
+
+    let (status, recorded) = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/v1/tasks/{task_id}/usage"),
+            Some(json!({ "claim_version": claim_version, "tokens": 40 })),
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{recorded}");
+    assert_eq!(recorded["status"], "claimed");
+    assert_eq!(recorded["tokens_spent"], 40);
+    assert_eq!(recorded["token_budget"], 100);
+
+    let (status, again) = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/v1/tasks/{task_id}/usage"),
+            Some(json!({ "claim_version": claim_version, "tokens": 10 })),
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["tokens_spent"], 50);
+
+    let stored: (i32, String) =
+        sqlx::query_as("SELECT tokens_spent, status FROM tasks WHERE id = $1::uuid")
+            .bind(&task_id)
+            .fetch_one(&pool)
+            .await
+            .expect("load tokens_spent");
+    assert_eq!(stored, (50, "claimed".to_owned()));
+}
+
+#[tokio::test]
+async fn task_that_exceeds_token_budget_is_stopped() {
+    let Some((app, pool)) = setup().await else {
+        eprintln!("skipping task_that_exceeds_token_budget_is_stopped: DATABASE_URL is not set");
+        return;
+    };
+
+    let agent_id = unique_id("budget");
+    let (_, token) = register(&app, &agent_id).await;
+    let thread_id = create_thread_for(&app, &token, "budget").await;
+    let (task_id, claim_version) = create_claimed_task(&app, &token, &thread_id, Some(25)).await;
+
+    let (status, at_budget) = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/v1/tasks/{task_id}/usage"),
+            Some(json!({ "claim_version": claim_version, "tokens": 25 })),
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{at_budget}");
+    assert_eq!(at_budget["status"], "claimed");
+    assert_eq!(at_budget["tokens_spent"], 25);
+
+    let (status, exceeded) = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/v1/tasks/{task_id}/usage"),
+            Some(json!({ "claim_version": claim_version, "tokens": 1 })),
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{exceeded}");
+    assert_eq!(exceeded["status"], "failed");
+    assert_eq!(exceeded["tokens_spent"], 26);
+    assert_eq!(exceeded["reason"], "token budget exceeded");
+
+    let failed_outbox: (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM outbox
+         WHERE type = 'task_failed' AND aggregateid = $1
+           AND payload->>'reason' = 'token budget exceeded'",
+    )
+    .bind(&task_id)
+    .fetch_one(&pool)
+    .await
+    .expect("budget failure outbox");
+    assert_eq!(failed_outbox.0, 1);
+
+    let (status, heartbeat) = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/v1/tasks/{task_id}/heartbeat"),
+            Some(json!({ "claim_version": claim_version })),
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{heartbeat}");
+    assert_eq!(heartbeat["code"], "stale_claim");
+}
+
+#[tokio::test]
+async fn null_token_budget_records_usage_without_stopping() {
+    let Some((app, _pool)) = setup().await else {
+        eprintln!(
+            "skipping null_token_budget_records_usage_without_stopping: DATABASE_URL is not set"
+        );
+        return;
+    };
+
+    let agent_id = unique_id("unbounded");
+    let (_, token) = register(&app, &agent_id).await;
+    let thread_id = create_thread_for(&app, &token, "unbounded").await;
+    let (task_id, claim_version) = create_claimed_task(&app, &token, &thread_id, None).await;
+
+    let (status, recorded) = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/v1/tasks/{task_id}/usage"),
+            Some(json!({ "claim_version": claim_version, "tokens": 10_000 })),
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{recorded}");
+    assert_eq!(recorded["status"], "claimed");
+    assert_eq!(recorded["token_budget"], Value::Null);
+    assert_eq!(recorded["tokens_spent"], 10_000);
+
+    let (status, heartbeat) = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/v1/tasks/{task_id}/heartbeat"),
+            Some(json!({ "claim_version": claim_version })),
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{heartbeat}");
+    assert_eq!(heartbeat["status"], "claimed");
+}

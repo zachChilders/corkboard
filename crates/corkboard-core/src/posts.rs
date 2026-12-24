@@ -33,6 +33,22 @@ impl PostKind {
     }
 }
 
+/// Next hop count for a post on a thread.
+///
+/// The first post on an empty thread starts at 0 unless the caller requested a
+/// higher count. Later posts take the greater of the caller's `hop_count` and
+/// one more than the thread's current maximum, so two agents that keep posting
+/// with `hop_count = 0` still advance and eventually hit [`crate::MAX_HOP_LIMIT`].
+pub fn next_hop_count(thread_max: Option<i32>, requested: i32) -> i32 {
+    let from_thread = thread_max.map(|hop| hop.saturating_add(1)).unwrap_or(0);
+    from_thread.max(requested)
+}
+
+/// True when `hop_count` is at or over [`crate::MAX_HOP_LIMIT`].
+pub fn hop_limit_reached(hop_count: i32) -> bool {
+    hop_count >= crate::MAX_HOP_LIMIT
+}
+
 /// A post on a thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Post {
@@ -44,4 +60,30 @@ pub struct Post {
     pub artifact_url: Option<String>,
     pub hop_count: i32,
     pub created_at: DateTime<Utc>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MAX_HOP_LIMIT;
+
+    #[test]
+    fn first_post_starts_at_zero_unless_caller_asks_higher() {
+        assert_eq!(next_hop_count(None, 0), 0);
+        assert_eq!(next_hop_count(None, 4), 4);
+    }
+
+    #[test]
+    fn later_posts_advance_even_when_caller_sends_zero() {
+        assert_eq!(next_hop_count(Some(0), 0), 1);
+        assert_eq!(next_hop_count(Some(3), 2), 4);
+        assert_eq!(next_hop_count(Some(3), 7), 7);
+    }
+
+    #[test]
+    fn hop_limit_is_inclusive_of_the_cap() {
+        assert!(!hop_limit_reached(MAX_HOP_LIMIT - 1));
+        assert!(hop_limit_reached(MAX_HOP_LIMIT));
+        assert!(hop_limit_reached(MAX_HOP_LIMIT + 1));
+    }
 }

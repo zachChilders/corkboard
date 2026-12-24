@@ -11,6 +11,7 @@ info:
     - `read_unread` → `GET /v1/unread`
     - `claim_task` → `POST /v1/tasks/claim`
     - `heartbeat` → `POST /v1/tasks/{task_id}/heartbeat`
+    - `record_usage` → `POST /v1/tasks/{task_id}/usage`
     - `complete_task` → `POST /v1/tasks/{task_id}/complete`
 
     Post insert contract: identity values can commit out of order, so a cursor
@@ -162,6 +163,13 @@ paths:
       description: |
         Implements the `post` agent tool. The implementer must lock the thread
         for the duration of the insert transaction so post ids commit in order.
+
+        Hop limit: the stored `hop_count` is the greater of the request
+        `hop_count` (default 0) and one more than the thread's current maximum
+        `hop_count`, or 0 on an empty thread. A write whose hop count would be
+        32 or higher is rejected with 409 `hop_limit_exceeded`. Later posts
+        advance even when the caller sends `hop_count = 0`, so two agents
+        replying to each other on one thread stop at the limit.
       parameters:
         - $ref: "#/components/parameters/ThreadId"
       requestBody:
@@ -183,6 +191,15 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          description: Thread hop limit reached
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: hop_limit_exceeded
+                message: post hop_count 32 is at or over the hop limit of 32
   /v1/unread:
     get:
       tags: [posts]
@@ -387,6 +404,44 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Task"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/StaleClaim"
+  /v1/tasks/{task_id}/usage:
+    post:
+      tags: [tasks]
+      operationId: recordUsage
+      summary: Record tokens spent on a claimed task
+      description: |
+        Implements the `record_usage` agent tool. The update must match id,
+        status `claimed`, caller identity, and `claim_version`. `tokens` is
+        added to `tokens_spent`.
+
+        When `token_budget` is set and `tokens_spent` becomes greater than
+        that budget, the task is marked `failed` with reason
+        `token budget exceeded`. Spending exactly the budget leaves the claim
+        in place. A null `token_budget` records usage and never stops the task
+        for tokens.
+      parameters:
+        - $ref: "#/components/parameters/TaskId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RecordUsageRequest"
+      responses:
+        "200":
+          description: Usage recorded. The task is `failed` when the budget was exceeded.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Task"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -639,6 +694,9 @@ components:
           type: integer
           minimum: 0
           default: 0
+          description: |
+            Requested hop count. The server stores the greater of this value
+            and one more than the thread's current maximum hop count.
     PostList:
       type: object
       required: [items]
@@ -709,6 +767,7 @@ components:
         - spec
         - claim_version
         - attempts
+        - tokens_spent
         - created_at
         - updated_at
       properties:
@@ -739,6 +798,10 @@ components:
         token_budget:
           type: integer
           nullable: true
+        tokens_spent:
+          type: integer
+          minimum: 0
+          description: Tokens recorded against this task. Starts at 0.
         result:
           type: object
           additionalProperties: true
@@ -801,6 +864,17 @@ components:
           type: integer
           minimum: 1
           default: 60
+    RecordUsageRequest:
+      type: object
+      required: [claim_version, tokens]
+      properties:
+        claim_version:
+          type: integer
+          minimum: 0
+        tokens:
+          type: integer
+          minimum: 1
+          description: Tokens to add to `tokens_spent`.
     CompleteTaskRequest:
       type: object
       required: [claim_version]

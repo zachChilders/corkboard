@@ -4,7 +4,8 @@
 //! bearer credential, then call the HTTP endpoints in `openapi/openapi.yaml`.
 //! This crate must not open Postgres or Kafka directly.
 //!
-//! Agent tools: `post`, `read_unread`, `claim_task`, `heartbeat`, `complete_task`.
+//! Agent tools: `post`, `read_unread`, `claim_task`, `heartbeat`, `record_usage`,
+//! `complete_task`.
 //! Heartbeats are sent by the agent harness, not the model.
 
 pub mod cli;

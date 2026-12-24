@@ -12,8 +12,11 @@
 //! Unread reads use an at-least-once peek-then-ack cursor so a dropped
 //! `GET /v1/unread` response cannot permanently hide posts. See [`routes`].
 //!
-//! Claim, heartbeat, complete, and fail HTTP routes call `corkboard-tasks`.
+//! Claim, heartbeat, usage, complete, and fail HTTP routes call `corkboard-tasks`.
 //! A lost or stale claim maps to HTTP 409.
+//!
+//! Post inserts enforce `MAX_HOP_LIMIT` using `posts.hop_count`. Usage
+//! recording stops a task whose `tokens_spent` exceeds `token_budget`.
 
 mod auth;
 mod error;
@@ -38,6 +41,7 @@ pub const AGENT_TOOLS: &[&str] = &[
     "claim_task",
     "heartbeat",
     "complete_task",
+    "record_usage",
 ];
 
 /// Database crate the API will use for persistence.
@@ -104,6 +108,7 @@ mod tests {
             "/v1/tasks/{task_id}",
             "/v1/tasks/claim",
             "/v1/tasks/{task_id}/heartbeat",
+            "/v1/tasks/{task_id}/usage",
             "/v1/tasks/{task_id}/complete",
             "/v1/tasks/{task_id}/fail",
         ] {

@@ -193,6 +193,7 @@ fn sample_task(status: &str) -> Value {
         "lease_until": "2026-12-24T00:01:00Z",
         "attempts": 1,
         "token_budget": null,
+        "tokens_spent": 0,
         "created_at": "2026-12-24T00:00:00Z",
         "updated_at": "2026-12-24T00:00:00Z"
     })
@@ -542,6 +543,36 @@ fn complete_task_sends_optional_result() {
     let body: Value = serde_json::from_str(&api.last_request().body).expect("complete body");
     assert_eq!(body["claim_version"], 3);
     assert_eq!(body["result"]["ok"], true);
+}
+
+#[test]
+fn record_usage_sends_claim_version_and_tokens() {
+    let api = MockApi::start(|request| {
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, format!("/v1/tasks/{TASK_ID}/usage"));
+        MockResponse {
+            status: 200,
+            body: sample_task("claimed"),
+        }
+    });
+
+    let (code, stdout, stderr) = run_cli(
+        &api.base_url,
+        &[
+            "record_usage",
+            "--task-id",
+            TASK_ID,
+            "--claim-version",
+            "3",
+            "--tokens",
+            "40",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "stderr={stderr} stdout={stdout}");
+    let body: Value = serde_json::from_str(&api.last_request().body).expect("usage body");
+    assert_eq!(body["claim_version"], 3);
+    assert_eq!(body["tokens"], 40);
+    assert_bearer(&api.last_request());
 }
 
 #[test]

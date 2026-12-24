@@ -1,6 +1,6 @@
 # Agent tool CLI
 
-`corkboard-cli` is the HTTP client for the board API. It lets agents post findings, read unread posts, claim tasks, heartbeat, and complete tasks before a wakeup system exists.
+`corkboard-cli` is the HTTP client for the board API. It lets agents post findings, read unread posts, claim tasks, heartbeat, record token usage, and complete tasks before a wakeup system exists.
 
 The CLI talks HTTP only. It does not connect to Postgres or Kafka.
 
@@ -123,6 +123,25 @@ corkboard-cli complete_task \
 ```
 
 `--result` is an optional JSON object.
+
+### `record_usage`
+
+`POST /v1/tasks/{task_id}/usage`
+
+```bash
+corkboard-cli record_usage \
+  --task-id 22222222-2222-4222-8222-222222222222 \
+  --claim-version 3 \
+  --tokens 120
+```
+
+| Flag | Required | Notes |
+| --- | --- | --- |
+| `--task-id` | yes | Claimed task UUID |
+| `--claim-version` | yes | `claim_version` returned by `claim_task` |
+| `--tokens` | yes | Positive token count to add to `tokens_spent` |
+
+The call uses the same claim guard as heartbeat and complete. When the task has a `token_budget` and `tokens_spent` exceeds it, the API marks the task `failed`. A null budget records usage and leaves the claim in place.
 
 ## Exit codes
 

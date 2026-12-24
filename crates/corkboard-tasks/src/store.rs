@@ -1,8 +1,9 @@
-//! Postgres implementation of claim, heartbeat, complete, and fail.
+//! Postgres implementation of claim, heartbeat, usage, complete, and fail.
 
 use chrono::{DateTime, Utc};
 use corkboard_core::{
-    AgentId, ClaimVersion, DEFAULT_LEASE_SECS, EventType, Task, TaskId, TaskStatus, ThreadId,
+    AgentId, ClaimVersion, DEFAULT_LEASE_SECS, EventType, TOKEN_BUDGET_EXCEEDED_REASON, Task,
+    TaskId, TaskStatus, ThreadId,
 };
 use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Transaction};
@@ -12,7 +13,7 @@ use crate::error::TaskError;
 use crate::{ClaimGuard, ClaimTarget};
 
 const TASK_COLUMNS: &str = "id, thread_id, status, spec, claimed_by, claim_version, \
-     lease_until, attempts, token_budget, result, reason, created_at, updated_at";
+     lease_until, attempts, token_budget, tokens_spent, result, reason, created_at, updated_at";
 
 #[derive(Debug, sqlx::FromRow)]
 struct TaskRow {
@@ -25,6 +26,7 @@ struct TaskRow {
     lease_until: Option<DateTime<Utc>>,
     attempts: i32,
     token_budget: Option<i32>,
+    tokens_spent: i32,
     result: Option<Value>,
     reason: Option<String>,
     created_at: DateTime<Utc>,
@@ -54,6 +56,7 @@ impl TaskRow {
             lease_until: self.lease_until,
             attempts: self.attempts,
             token_budget: self.token_budget,
+            tokens_spent: self.tokens_spent,
             result: self.result,
             reason: self.reason,
             created_at: self.created_at,
@@ -155,6 +158,106 @@ pub(crate) async fn heartbeat(
         })
     })
     .await
+}
+
+pub(crate) async fn record_usage(
+    pool: &PgPool,
+    agent_id: &str,
+    guard: ClaimGuard,
+    tokens: i32,
+) -> Result<Task, TaskError> {
+    let agent_id = require_agent_id(agent_id)?;
+    if tokens < 1 {
+        return Err(TaskError::InvalidTokens { tokens });
+    }
+
+    let mut tx = pool.begin().await?;
+    let locked = sqlx::query_as::<_, TaskRow>(&format!(
+        "SELECT {TASK_COLUMNS}
+         FROM tasks
+         WHERE id = $1
+         FOR UPDATE"
+    ))
+    .bind(guard.task_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some(current) = locked else {
+        tx.rollback().await?;
+        return Err(TaskError::NotFound {
+            task_id: guard.task_id,
+        });
+    };
+
+    if current.status != "claimed"
+        || current.claimed_by.as_deref() != Some(agent_id)
+        || current.claim_version != guard.claim_version
+    {
+        tx.rollback().await?;
+        return Err(TaskError::LostClaim {
+            task_id: guard.task_id,
+        });
+    }
+
+    let Some(tokens_spent) = current.tokens_spent.checked_add(tokens) else {
+        tx.rollback().await?;
+        return Err(TaskError::TokenOverflow);
+    };
+
+    let exceeds_budget = current
+        .token_budget
+        .is_some_and(|budget| tokens_spent > budget);
+
+    let row = if exceeds_budget {
+        sqlx::query_as::<_, TaskRow>(&format!(
+            "UPDATE tasks
+             SET tokens_spent = $2,
+                 status = 'failed',
+                 reason = $3,
+                 updated_at = now()
+             WHERE id = $1
+             RETURNING {TASK_COLUMNS}"
+        ))
+        .bind(guard.task_id)
+        .bind(tokens_spent)
+        .bind(TOKEN_BUDGET_EXCEEDED_REASON)
+        .fetch_one(&mut *tx)
+        .await?
+    } else {
+        sqlx::query_as::<_, TaskRow>(&format!(
+            "UPDATE tasks
+             SET tokens_spent = $2,
+                 updated_at = now()
+             WHERE id = $1
+             RETURNING {TASK_COLUMNS}"
+        ))
+        .bind(guard.task_id)
+        .bind(tokens_spent)
+        .fetch_one(&mut *tx)
+        .await?
+    };
+
+    let task = row.into_task()?;
+    if exceeds_budget {
+        insert_outbox(
+            &mut tx,
+            &task,
+            EventType::TaskFailed,
+            json!({
+                "task_id": task.id,
+                "thread_id": task.thread_id,
+                "claimed_by": task.claimed_by,
+                "claim_version": task.claim_version,
+                "status": task.status.as_str(),
+                "reason": TOKEN_BUDGET_EXCEEDED_REASON,
+                "token_budget": task.token_budget,
+                "tokens_spent": task.tokens_spent,
+            }),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(task)
 }
 
 pub(crate) async fn complete_task(
