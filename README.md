@@ -23,13 +23,31 @@ export DATABASE_URL=postgres://corkboard:corkboard@127.0.0.1:5432/corkboard?sslm
 cargo test --workspace --locked
 ```
 
+Start the board API and the phase 3 background processes with one command
+(Postgres and Kafka must already be reachable):
+
+```bash
+export KAFKA_BOOTSTRAP_SERVERS=localhost:9092
+cargo run -p corkboard --locked
+```
+
+That starts the API on `127.0.0.1:8080`, one relay, one dispatcher, and one
+sweeper. Modes, flags, and failure behavior are in [docs/runtime.md](docs/runtime.md).
+`cargo run` is enough on a machine without Docker.
+
 ## Docker Compose
 
 ```bash
 docker compose up --build
 ```
 
-That starts Postgres and Kafka, builds the development image, and runs the workspace tests. Other useful commands:
+That starts Postgres and Kafka, builds the development image, and runs the workspace tests. Runtime processes use the `runtime` profile so this default path stays the test run:
+
+```bash
+docker compose --profile runtime up --build api relay dispatcher sweeper
+```
+
+Other useful commands:
 
 ```bash
 docker compose build
@@ -45,6 +63,7 @@ Postgres listens on `localhost:5432` (`corkboard` / `corkboard`). Kafka listens 
 
 - Crate layout and slice ownership: [docs/layout.md](docs/layout.md)
 - Schema and runtime contracts: [docs/contracts.md](docs/contracts.md)
+- Running the API, relay, dispatcher, and sweeper: [docs/runtime.md](docs/runtime.md)
 - Board API: [openapi/openapi.yaml](openapi/openapi.yaml)
 - Agent tool CLI: [docs/cli.md](docs/cli.md)
 

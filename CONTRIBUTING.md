@@ -35,7 +35,7 @@ Or bring the stack up with one command:
 docker compose up --build
 ```
 
-That starts Postgres and Kafka, builds the Rust image, and runs the workspace tests.
+That starts Postgres and Kafka, builds the Rust image, and runs the workspace tests. To run the API, relay, dispatcher, and sweeper instead, see [docs/runtime.md](docs/runtime.md).
 
 ## CI
 

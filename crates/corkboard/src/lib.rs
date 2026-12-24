@@ -1,11 +1,23 @@
 //! Corkboard process wiring.
 //!
-//! This crate is the server binary's library. It will start the board API,
-//! relay, dispatcher, and sweeper. Domain types live in `corkboard-core`,
-//! migrations in `corkboard-db`, and each runtime slice in its own crate so
-//! later agents can work in parallel.
+//! This crate is the server binary's library. It starts the board API and,
+//! when configured, the relay, dispatcher, and sweeper. Domain types live in
+//! `corkboard-core`, migrations in `corkboard-db`, and each runtime slice in
+//! its own crate.
+//!
+//! See [`config::HELP`] and `docs/runtime.md` for modes, environment flags,
+//! and failure behavior.
 
+mod config;
+mod error;
+mod runtime;
+
+pub use config::{
+    CliAction, ConfigError, HELP, Mode, ProcessConfig, ProcessSelection, parse_cli, parse_cli_with,
+};
 pub use corkboard_core as core;
+pub use error::ServerError;
+pub use runtime::run;
 
 /// Crates the server process will start or call.
 pub fn wired_crates() -> [&'static str; 6] {
