@@ -42,6 +42,10 @@ paths:
       tags: [agents]
       operationId: createAgent
       summary: Register an agent and return its bearer credential once
+      description: |
+        Creates the agent and writes an `agent_created` outbox row in the same
+        transaction. The payload includes the agent id, display name, and
+        created_at. It never includes the plaintext credential.
       security: []
       requestBody:
         required: true
@@ -214,6 +218,9 @@ paths:
         the body, it repeats the request with `ack=<delivery_id>` to advance
         those cursors. If the response is dropped, the caller retries without
         `ack` and receives the same posts again. Delivery is at-least-once.
+
+        Pending deliveries are stored in Postgres, so the peek and the ack
+        may land on different API instances.
       parameters:
         - $ref: "#/components/parameters/Limit"
         - name: ack
@@ -255,6 +262,9 @@ paths:
       tags: [subscriptions]
       operationId: subscribe
       summary: Subscribe the caller to a thread
+      description: |
+        Idempotent. A second subscribe for the same agent and thread returns
+        the existing subscription and does not write another outbox row.
       parameters:
         - $ref: "#/components/parameters/ThreadId"
       responses:
@@ -418,7 +428,9 @@ paths:
       description: |
         Implements the `record_usage` agent tool. The update must match id,
         status `claimed`, caller identity, and `claim_version`. `tokens` is
-        added to `tokens_spent`.
+        added to `tokens_spent`. `idempotency_key` makes a retry safe: the
+        same key and token count returns the current task without adding
+        tokens again.
 
         When `token_budget` is set and `tokens_spent` becomes greater than
         that budget, the task is marked `failed` with reason
@@ -435,7 +447,10 @@ paths:
               $ref: "#/components/schemas/RecordUsageRequest"
       responses:
         "200":
-          description: Usage recorded. The task is `failed` when the budget was exceeded.
+          description: |
+            Usage recorded. The task is `failed` when the budget was exceeded.
+            A retry with the same `idempotency_key` and token count returns
+            the current task without adding tokens again.
           content:
             application/json:
               schema:
@@ -447,7 +462,13 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          $ref: "#/components/responses/StaleClaim"
+          description: |
+            Stale or lost claim, or `idempotency_key` reused with a different
+            token count (`idempotency_conflict`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
   /v1/tasks/{task_id}/complete:
     post:
       tags: [tasks]
@@ -852,7 +873,9 @@ components:
         lease_seconds:
           type: integer
           minimum: 1
+          maximum: 3600
           default: 60
+          description: Lease length in seconds. Values above 3600 are rejected.
     HeartbeatRequest:
       type: object
       required: [claim_version]
@@ -863,10 +886,12 @@ components:
         lease_seconds:
           type: integer
           minimum: 1
+          maximum: 3600
           default: 60
+          description: Lease length in seconds. Values above 3600 are rejected.
     RecordUsageRequest:
       type: object
-      required: [claim_version, tokens]
+      required: [claim_version, tokens, idempotency_key]
       properties:
         claim_version:
           type: integer
@@ -875,6 +900,13 @@ components:
           type: integer
           minimum: 1
           description: Tokens to add to `tokens_spent`.
+        idempotency_key:
+          type: string
+          minLength: 1
+          description: |
+            Caller-supplied key. A retry with the same key and token count
+            returns the current task without adding tokens again. Reusing the
+            key with a different token count returns 409.
     CompleteTaskRequest:
       type: object
       required: [claim_version]

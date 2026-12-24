@@ -1,6 +1,7 @@
 //! Transactional outbox writes.
 //!
-//! Every board state change inserts an `outbox` row in the same transaction.
+//! Every board state change, including agent registration, inserts an `outbox`
+//! row in the same transaction.
 //! The relay later publishes unpublished rows; this crate only writes them.
 
 use corkboard_core::EventType;

@@ -104,12 +104,24 @@ impl From<corkboard_tasks::TaskError> for ApiError {
                 "stale_claim",
                 format!("stale or lost claim for task {task_id}"),
             ),
-            corkboard_tasks::TaskError::InvalidLeaseSeconds { lease_seconds } => Self::bad_request(
-                format!("lease_seconds must be at least 1, got {lease_seconds}"),
-            ),
+            corkboard_tasks::TaskError::InvalidLeaseSeconds { lease_seconds } => {
+                Self::bad_request(format!(
+                    "lease_seconds must be between 1 and {}, got {lease_seconds}",
+                    corkboard_core::MAX_LEASE_SECS
+                ))
+            }
             corkboard_tasks::TaskError::InvalidTokens { tokens } => {
                 Self::bad_request(format!("tokens must be at least 1, got {tokens}"))
             }
+            corkboard_tasks::TaskError::InvalidIdempotencyKey => {
+                Self::bad_request("idempotency_key must be non-empty")
+            }
+            corkboard_tasks::TaskError::IdempotencyConflict { idempotency_key } => Self::conflict(
+                "idempotency_conflict",
+                format!(
+                    "idempotency_key {idempotency_key} was already used with a different tokens value"
+                ),
+            ),
             corkboard_tasks::TaskError::TokenOverflow => {
                 Self::bad_request("tokens_spent would overflow")
             }

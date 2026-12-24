@@ -22,7 +22,7 @@ use corkboard_core::EventType;
 static DB_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 async fn pool_from_env() -> Option<PgPool> {
-    let url = std::env::var("DATABASE_URL").ok()?;
+    let url = corkboard_db::database_url_for_tests()?;
     let pool = corkboard_db::connect(&url)
         .await
         .expect("connect to DATABASE_URL");
@@ -121,6 +121,7 @@ fn dispatcher(pool: PgPool, wake: RecordingWakeAdapter) -> Dispatcher<RecordingW
 fn post_created_wakes_subscribers() {
     assert!(wakes_subscribers(EventType::PostCreated));
     assert!(!wakes_subscribers(EventType::TaskHeartbeat));
+    assert!(!wakes_subscribers(EventType::AgentCreated));
     assert!(!wakes_subscribers(EventType::ThreadCreated));
     assert!(!wakes_subscribers(EventType::SubscriptionChanged));
 }

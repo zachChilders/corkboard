@@ -3,10 +3,10 @@
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::{connect, migrate};
+use super::{connect, database_url_for_tests, migrate};
 
 async fn pool_from_env() -> Option<PgPool> {
-    let url = std::env::var("DATABASE_URL").ok()?;
+    let url = database_url_for_tests()?;
     let pool = connect(&url).await.expect("connect to DATABASE_URL");
     migrate(&pool).await.expect("apply migrations");
     Some(pool)
@@ -58,8 +58,10 @@ async fn migrations_apply_cleanly() {
         "outbox",
         "posts",
         "subscriptions",
+        "task_usage_reports",
         "tasks",
         "threads",
+        "unread_deliveries",
     ] {
         assert!(
             names.contains(&expected),

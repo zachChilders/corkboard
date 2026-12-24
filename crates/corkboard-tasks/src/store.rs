@@ -2,8 +2,8 @@
 
 use chrono::{DateTime, Utc};
 use corkboard_core::{
-    AgentId, ClaimVersion, DEFAULT_LEASE_SECS, EventType, TOKEN_BUDGET_EXCEEDED_REASON, Task,
-    TaskId, TaskStatus, ThreadId,
+    AgentId, ClaimVersion, DEFAULT_LEASE_SECS, EventType, MAX_LEASE_SECS,
+    TOKEN_BUDGET_EXCEEDED_REASON, Task, TaskId, TaskStatus, ThreadId,
 };
 use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Transaction};
@@ -165,10 +165,15 @@ pub(crate) async fn record_usage(
     agent_id: &str,
     guard: ClaimGuard,
     tokens: i32,
+    idempotency_key: &str,
 ) -> Result<Task, TaskError> {
     let agent_id = require_agent_id(agent_id)?;
     if tokens < 1 {
         return Err(TaskError::InvalidTokens { tokens });
+    }
+    let idempotency_key = idempotency_key.trim();
+    if idempotency_key.is_empty() {
+        return Err(TaskError::InvalidIdempotencyKey);
     }
 
     let mut tx = pool.begin().await?;
@@ -188,6 +193,27 @@ pub(crate) async fn record_usage(
             task_id: guard.task_id,
         });
     };
+
+    let prior: Option<(i32,)> = sqlx::query_as(
+        "SELECT tokens FROM task_usage_reports
+         WHERE task_id = $1 AND idempotency_key = $2",
+    )
+    .bind(guard.task_id)
+    .bind(idempotency_key)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some((stored_tokens,)) = prior {
+        tx.rollback().await?;
+        if stored_tokens != tokens {
+            return Err(TaskError::IdempotencyConflict {
+                idempotency_key: idempotency_key.to_owned(),
+            });
+        }
+        // Replay of a successful report. Return the current row even if the
+        // original report later failed the claim (for example by exceeding
+        // the token budget).
+        return current.into_task();
+    }
 
     if current.status != "claimed"
         || current.claimed_by.as_deref() != Some(agent_id)
@@ -236,6 +262,16 @@ pub(crate) async fn record_usage(
         .fetch_one(&mut *tx)
         .await?
     };
+
+    sqlx::query(
+        "INSERT INTO task_usage_reports (task_id, idempotency_key, tokens)
+         VALUES ($1, $2, $3)",
+    )
+    .bind(guard.task_id)
+    .bind(idempotency_key)
+    .bind(tokens)
+    .execute(&mut *tx)
+    .await?;
 
     let task = row.into_task()?;
     if exceeds_budget {
@@ -458,7 +494,7 @@ fn require_agent_id(agent_id: &str) -> Result<&str, TaskError> {
 
 fn resolve_lease_seconds(lease_seconds: Option<i64>) -> Result<i64, TaskError> {
     let seconds = lease_seconds.unwrap_or(DEFAULT_LEASE_SECS);
-    if seconds < 1 {
+    if !(1..=MAX_LEASE_SECS).contains(&seconds) {
         Err(TaskError::InvalidLeaseSeconds {
             lease_seconds: seconds,
         })

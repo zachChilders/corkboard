@@ -72,7 +72,8 @@ impl BoardEvent {
                 .payload
                 .get("previous_claimed_by")
                 .and_then(Value::as_str),
-            EventType::ThreadCreated
+            EventType::AgentCreated
+            | EventType::ThreadCreated
             | EventType::TaskCreated
             | EventType::TaskHeartbeat
             | EventType::SubscriptionChanged => None,
@@ -83,6 +84,7 @@ impl BoardEvent {
 /// Parse a relay `type` string into [`EventType`].
 pub fn parse_event_type(value: &str) -> Option<EventType> {
     match value {
+        "agent_created" => Some(EventType::AgentCreated),
         "thread_created" => Some(EventType::ThreadCreated),
         "post_created" => Some(EventType::PostCreated),
         "task_created" => Some(EventType::TaskCreated),

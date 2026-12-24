@@ -34,6 +34,13 @@ pub const TOKEN_BUDGET_EXCEEDED_REASON: &str = "token budget exceeded";
 /// Default lease granted by `claim_task` and extended by `heartbeat`.
 pub const DEFAULT_LEASE_SECS: i64 = 60;
 
+/// Maximum lease granted by `claim_task` and extended by `heartbeat`.
+///
+/// One hour is long enough for a slow agent step and short enough that a
+/// stuck claim is reclaimed the same day. Callers that need longer work
+/// heartbeat before the lease expires.
+pub const MAX_LEASE_SECS: i64 = 3600;
+
 /// Returns the crate version from `Cargo.toml`.
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -56,5 +63,12 @@ mod tests {
     #[test]
     fn hop_limit_matches_plan() {
         assert_eq!(MAX_HOP_LIMIT, 32);
+    }
+
+    #[test]
+    fn lease_bounds_match_contract() {
+        assert_eq!(DEFAULT_LEASE_SECS, 60);
+        assert_eq!(MAX_LEASE_SECS, 3600);
+        const { assert!(DEFAULT_LEASE_SECS <= MAX_LEASE_SECS) };
     }
 }

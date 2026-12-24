@@ -76,7 +76,7 @@ impl EventPublisher for RecordingPublisher {
 }
 
 async fn pool_from_env() -> Option<PgPool> {
-    let url = std::env::var("DATABASE_URL").ok()?;
+    let url = corkboard_db::database_url_for_tests()?;
     let pool = corkboard_db::connect(&url)
         .await
         .expect("connect to DATABASE_URL");

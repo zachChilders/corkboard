@@ -35,5 +35,29 @@ pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
+/// `DATABASE_URL` for tests.
+///
+/// Returns `None` when the variable is unset outside CI, so local runs can
+/// skip database cases. When `CI` is set, a missing `DATABASE_URL` panics so
+/// CI cannot pass by skipping those tests.
+pub fn database_url_for_tests() -> Option<String> {
+    match std::env::var("DATABASE_URL") {
+        Ok(url) if !url.trim().is_empty() => Some(url),
+        _ => {
+            if ci_is_set() {
+                panic!("DATABASE_URL must be set when CI is set");
+            }
+            None
+        }
+    }
+}
+
+fn ci_is_set() -> bool {
+    std::env::var("CI").ok().is_some_and(|value| {
+        let value = value.trim();
+        !value.is_empty() && value != "0" && !value.eq_ignore_ascii_case("false")
+    })
+}
+
 #[cfg(test)]
 mod tests;

@@ -15,7 +15,7 @@ Phase 1 lays down the contracts: Postgres schema, OpenAPI, crate boundaries, and
 cargo test --workspace --locked
 ```
 
-Database tests run when `DATABASE_URL` is set. With Compose:
+Database tests run when `DATABASE_URL` is set. When `CI` is set, a missing `DATABASE_URL` fails the tests instead of skipping them. With Compose:
 
 ```bash
 docker compose up -d postgres kafka
