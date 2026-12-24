@@ -1,0 +1,31 @@
+//! Transactional outbox writes.
+//!
+//! Every board state change inserts an `outbox` row in the same transaction.
+//! The relay later publishes unpublished rows; this crate only writes them.
+
+use corkboard_core::EventType;
+use serde_json::Value;
+use sqlx::{Postgres, Transaction};
+use uuid::Uuid;
+
+/// Insert one unpublished outbox event on an open transaction.
+pub async fn insert_outbox(
+    tx: &mut Transaction<'_, Postgres>,
+    aggregate_type: &str,
+    aggregate_id: &str,
+    event_type: EventType,
+    payload: Value,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO outbox (id, aggregatetype, aggregateid, type, payload)
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(aggregate_type)
+    .bind(aggregate_id)
+    .bind(event_type.as_str())
+    .bind(payload)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}

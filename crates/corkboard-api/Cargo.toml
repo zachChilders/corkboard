@@ -1,6 +1,6 @@
 [package]
 name = "corkboard-api"
-description = "Board HTTP API skeleton for Corkboard"
+description = "Board HTTP API for Corkboard"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,12 +9,24 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+axum = "0.8"
+chrono.workspace = true
 corkboard-core.workspace = true
 corkboard-db.workspace = true
 corkboard-tasks.workspace = true
+hex = "0.4"
+rand = "0.8"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+sqlx.workspace = true
+tokio = { workspace = true, features = ["net", "signal", "time"] }
+uuid.workspace = true
 
 [dev-dependencies]
+http-body-util = "0.1"
 serde_yaml.workspace = true
+tower = { version = "0.5", features = ["util"] }
 
 [lints]
 workspace = true
