@@ -615,13 +615,26 @@ async fn claim_heartbeat_complete_and_stale_claim_maps_to_409() {
         json_request(
             "POST",
             &format!("/v1/tasks/{task_id}/complete"),
-            Some(json!({ "claim_version": claim_version - 1 })),
+            Some(json!({
+                "claim_version": claim_version - 1,
+                "result": { "from": "stale complete" }
+            })),
             Some(&token),
         ),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{stale}");
     assert_eq!(stale["code"], "stale_claim");
+
+    let (status, after_stale) = send(
+        &app,
+        json_request("GET", &format!("/v1/tasks/{task_id}"), None, Some(&token)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{after_stale}");
+    assert_eq!(after_stale["status"], "claimed");
+    assert_eq!(after_stale["result"], Value::Null);
+    assert_eq!(after_stale["reason"], Value::Null);
 
     let (status, stale_heartbeat) = send(
         &app,
@@ -648,6 +661,8 @@ async fn claim_heartbeat_complete_and_stale_claim_maps_to_409() {
     .await;
     assert_eq!(status, StatusCode::OK, "{completed}");
     assert_eq!(completed["status"], "done");
+    assert_eq!(completed["result"], json!({ "ok": true }));
+    assert_eq!(completed["reason"], Value::Null);
 
     let (status, fetched) = send(
         &app,
@@ -656,6 +671,8 @@ async fn claim_heartbeat_complete_and_stale_claim_maps_to_409() {
     .await;
     assert_eq!(status, StatusCode::OK, "{fetched}");
     assert_eq!(fetched["status"], "done");
+    assert_eq!(fetched["result"], json!({ "ok": true }));
+    assert_eq!(fetched["reason"], Value::Null);
 }
 
 #[tokio::test]
@@ -734,4 +751,16 @@ async fn fail_route_and_empty_claim_conflict() {
     .await;
     assert_eq!(status, StatusCode::OK, "{failed}");
     assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["reason"], "gave up");
+    assert_eq!(failed["result"], Value::Null);
+
+    let (status, fetched) = send(
+        &app,
+        json_request("GET", &format!("/v1/tasks/{task_id}"), None, Some(&token)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{fetched}");
+    assert_eq!(fetched["status"], "failed");
+    assert_eq!(fetched["reason"], "gave up");
+    assert_eq!(fetched["result"], Value::Null);
 }

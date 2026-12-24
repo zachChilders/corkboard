@@ -148,6 +148,8 @@ pub struct TaskRow {
     pub lease_until: Option<DateTime<Utc>>,
     pub attempts: i32,
     pub token_budget: Option<i32>,
+    pub result: Option<Value>,
+    pub reason: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -177,6 +179,8 @@ impl TryFrom<TaskRow> for Task {
             lease_until: row.lease_until,
             attempts: row.attempts,
             token_budget: row.token_budget,
+            result: row.result,
+            reason: row.reason,
             created_at: row.created_at,
             updated_at: row.updated_at,
         })

@@ -14,6 +14,8 @@ struct StoredTask {
     claimed_by: Option<String>,
     claim_version: i32,
     attempts: i32,
+    result: Option<Value>,
+    reason: Option<String>,
 }
 
 async fn pool_from_env() -> Option<PgPool> {
@@ -61,8 +63,16 @@ async fn insert_open_task(pool: &PgPool, thread_id: Uuid) -> Uuid {
 }
 
 async fn load_task(pool: &PgPool, task_id: Uuid) -> StoredTask {
-    let row: (String, Option<String>, i32, i32) = sqlx::query_as(
-        "SELECT status, claimed_by, claim_version, attempts FROM tasks WHERE id = $1",
+    let row: (
+        String,
+        Option<String>,
+        i32,
+        i32,
+        Option<Value>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT status, claimed_by, claim_version, attempts, result, reason
+         FROM tasks WHERE id = $1",
     )
     .bind(task_id)
     .fetch_one(pool)
@@ -80,6 +90,8 @@ async fn load_task(pool: &PgPool, task_id: Uuid) -> StoredTask {
         claimed_by: row.1,
         claim_version: row.2,
         attempts: row.3,
+        result: row.4,
+        reason: row.5,
     }
 }
 
@@ -294,6 +306,8 @@ async fn stale_claim_version_cannot_complete() {
     let stored = load_task(&pool, task_id).await;
     assert_eq!(stored.status, TaskStatus::Claimed);
     assert_eq!(stored.claimed_by.as_deref(), Some(agent.as_str()));
+    assert_eq!(stored.result, None);
+    assert_eq!(stored.reason, None);
 }
 
 #[tokio::test]
@@ -337,6 +351,8 @@ async fn expired_and_reclaimed_task_rejects_stale_completion() {
     assert_eq!(stored.status, TaskStatus::Claimed);
     assert_eq!(stored.claimed_by.as_deref(), Some(worker_b.as_str()));
     assert_eq!(stored.claim_version, second.claim_version);
+    assert_eq!(stored.result, None);
+    assert_eq!(stored.reason, None);
 
     let done = complete_task(
         &pool,
@@ -347,6 +363,13 @@ async fn expired_and_reclaimed_task_rejects_stale_completion() {
     .await
     .expect("current claimer can complete");
     assert_eq!(done.status, TaskStatus::Done);
+    assert_eq!(done.result, Some(json!({"from": "current worker"})));
+    assert_eq!(done.reason, None);
+
+    let stored = load_task(&pool, task_id).await;
+    assert_eq!(stored.status, TaskStatus::Done);
+    assert_eq!(stored.result, Some(json!({"from": "current worker"})));
+    assert_eq!(stored.reason, None);
 
     let payloads = outbox_payloads(&pool, task_id, "task_completed").await;
     assert_eq!(payloads.len(), 1);
@@ -432,6 +455,11 @@ async fn fail_rejects_lost_claim_and_records_reason() {
     .expect_err("stale fail must be rejected");
     assert!(stale.is_lost_claim(), "got {stale:?}");
 
+    let stored = load_task(&pool, task_id).await;
+    assert_eq!(stored.status, TaskStatus::Claimed);
+    assert_eq!(stored.result, None);
+    assert_eq!(stored.reason, None);
+
     let failed = fail_task(
         &pool,
         &worker_b,
@@ -441,6 +469,13 @@ async fn fail_rejects_lost_claim_and_records_reason() {
     .await
     .expect("current claimer can fail");
     assert_eq!(failed.status, TaskStatus::Failed);
+    assert_eq!(failed.reason.as_deref(), Some("tool exploded"));
+    assert_eq!(failed.result, None);
+
+    let stored = load_task(&pool, task_id).await;
+    assert_eq!(stored.status, TaskStatus::Failed);
+    assert_eq!(stored.reason.as_deref(), Some("tool exploded"));
+    assert_eq!(stored.result, None);
 
     let payloads = outbox_payloads(&pool, task_id, "task_failed").await;
     assert_eq!(payloads.len(), 1);
@@ -480,6 +515,62 @@ async fn missing_task_is_not_found() {
     .await
     .expect_err("complete missing");
     assert!(matches!(complete, TaskError::NotFound { task_id } if task_id == missing));
+}
+
+#[tokio::test]
+async fn completed_result_and_failed_reason_are_readable_from_the_task() {
+    let Some(pool) = pool_from_env().await else {
+        eprintln!(
+            "skipping completed_result_and_failed_reason_are_readable_from_the_task: DATABASE_URL is not set"
+        );
+        return;
+    };
+
+    let agent = unique_agent_id("agent-outcome");
+    insert_agent(&pool, &agent).await;
+    let thread_id = insert_thread(&pool, &agent).await;
+
+    let done_id = insert_open_task(&pool, thread_id).await;
+    let claimed_done = claim_task(&pool, &agent, ClaimTarget::Task(done_id), None)
+        .await
+        .expect("claim task to complete");
+    let done = complete_task(
+        &pool,
+        &agent,
+        guard(&claimed_done),
+        Some(json!({"ok": true, "notes": "stored on the task"})),
+    )
+    .await
+    .expect("complete");
+    assert_eq!(
+        done.result,
+        Some(json!({"ok": true, "notes": "stored on the task"}))
+    );
+    let stored_done = load_task(&pool, done_id).await;
+    assert_eq!(stored_done.status, TaskStatus::Done);
+    assert_eq!(
+        stored_done.result,
+        Some(json!({"ok": true, "notes": "stored on the task"}))
+    );
+    assert_eq!(stored_done.reason, None);
+
+    let failed_id = insert_open_task(&pool, thread_id).await;
+    let claimed_fail = claim_task(&pool, &agent, ClaimTarget::Task(failed_id), None)
+        .await
+        .expect("claim task to fail");
+    let failed = fail_task(
+        &pool,
+        &agent,
+        guard(&claimed_fail),
+        Some("dependency missing".to_owned()),
+    )
+    .await
+    .expect("fail");
+    assert_eq!(failed.reason.as_deref(), Some("dependency missing"));
+    let stored_failed = load_task(&pool, failed_id).await;
+    assert_eq!(stored_failed.status, TaskStatus::Failed);
+    assert_eq!(stored_failed.reason.as_deref(), Some("dependency missing"));
+    assert_eq!(stored_failed.result, None);
 }
 
 #[test]

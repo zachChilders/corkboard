@@ -12,7 +12,7 @@ use crate::error::TaskError;
 use crate::{ClaimGuard, ClaimTarget};
 
 const TASK_COLUMNS: &str = "id, thread_id, status, spec, claimed_by, claim_version, \
-     lease_until, attempts, token_budget, created_at, updated_at";
+     lease_until, attempts, token_budget, result, reason, created_at, updated_at";
 
 #[derive(Debug, sqlx::FromRow)]
 struct TaskRow {
@@ -25,6 +25,8 @@ struct TaskRow {
     lease_until: Option<DateTime<Utc>>,
     attempts: i32,
     token_budget: Option<i32>,
+    result: Option<Value>,
+    reason: Option<String>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -52,6 +54,8 @@ impl TaskRow {
             lease_until: self.lease_until,
             attempts: self.attempts,
             token_budget: self.token_budget,
+            result: self.result,
+            reason: self.reason,
             created_at: self.created_at,
             updated_at: self.updated_at,
         })
@@ -209,6 +213,8 @@ async fn finish_claim(
     let row = sqlx::query_as::<_, TaskRow>(&format!(
         "UPDATE tasks
          SET status = $4,
+             result = $5,
+             reason = $6,
              updated_at = now()
          WHERE id = $1
            AND status = 'claimed'
@@ -220,6 +226,8 @@ async fn finish_claim(
     .bind(agent_id)
     .bind(guard.claim_version)
     .bind(finish.status)
+    .bind(&finish.result)
+    .bind(&finish.reason)
     .fetch_optional(&mut *tx)
     .await?;
 

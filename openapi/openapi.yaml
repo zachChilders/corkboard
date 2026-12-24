@@ -400,7 +400,8 @@ paths:
       summary: Mark a claimed task done
       description: |
         Implements the `complete_task` agent tool. The update must match id,
-        status `claimed`, caller identity, and `claim_version`.
+        status `claimed`, caller identity, and `claim_version`. On success the
+        optional `result` is stored on the task and on the outbox payload.
       parameters:
         - $ref: "#/components/parameters/TaskId"
       requestBody:
@@ -429,7 +430,8 @@ paths:
       summary: Mark a claimed task failed
       description: |
         The update must match id, status `claimed`, caller identity, and
-        `claim_version`.
+        `claim_version`. On success the optional `reason` is stored on the
+        task and on the outbox payload.
       parameters:
         - $ref: "#/components/parameters/TaskId"
       requestBody:
@@ -737,6 +739,15 @@ components:
         token_budget:
           type: integer
           nullable: true
+        result:
+          type: object
+          additionalProperties: true
+          nullable: true
+          description: Completion result stored by complete. Null until the task is done.
+        reason:
+          type: string
+          nullable: true
+          description: Failure reason stored by fail. Null until the task is failed.
         created_at:
           type: string
           format: date-time
