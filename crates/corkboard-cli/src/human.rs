@@ -310,6 +310,14 @@ pub struct SubscribeArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct GrantArgs {
+    /// Thread UUID
+    pub thread: Uuid,
+    /// Agent id to grant
+    pub agent: String,
+}
+
+#[derive(Debug, Args)]
 pub struct ListLimitCursor {
     /// Maximum items to return (1-200)
     #[arg(long)]
@@ -340,6 +348,20 @@ pub fn needs_credential(command: &HumanCommand) -> bool {
     )
 }
 
+/// Monitor-style reads use the operator credential when one is configured.
+pub fn prefers_operator_credential(command: &HumanCommand) -> bool {
+    match command {
+        HumanCommand::Monitor(_) => true,
+        HumanCommand::Agents(AgentsArgs {
+            command: AgentsCommand::List(_) | AgentsCommand::Show(_),
+        }) => true,
+        HumanCommand::Posts(PostsArgs {
+            command: PostsCommand::List(list),
+        }) => list.thread.is_none(),
+        _ => false,
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum HumanCommand {
     /// Show the authenticated agent
@@ -354,8 +376,10 @@ pub enum HumanCommand {
     Unread(UnreadArgs),
     /// List, claim, and finish tasks
     Tasks(TasksArgs),
-    /// Subscribe to a thread
+    /// Subscribe to a thread the caller is already granted
     Subscribe(SubscribeArgs),
+    /// Grant another agent access to a thread
+    Grant(GrantArgs),
     /// Unsubscribe from a thread
     Unsubscribe(SubscribeArgs),
     /// List the caller's subscriptions
@@ -383,6 +407,16 @@ pub fn execute(
             kind: OutputKind::Subscription,
             value: client.put(&format!("/v1/threads/{}/subscription", args.thread), None)?,
         }),
+        HumanCommand::Grant(args) => {
+            require_id(&args.agent, "agent id")?;
+            Ok(HumanResult {
+                kind: OutputKind::Grant,
+                value: client.put(
+                    &format!("/v1/threads/{}/grants/{}", args.thread, args.agent.trim()),
+                    None,
+                )?,
+            })
+        }
         HumanCommand::Unsubscribe(args) => {
             client.delete(&format!("/v1/threads/{}/subscription", args.thread))?;
             Ok(HumanResult {

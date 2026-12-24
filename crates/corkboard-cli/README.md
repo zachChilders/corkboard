@@ -7,6 +7,8 @@ See [docs/cli.md](../../docs/cli.md) for flags, environment variables, exit code
 ```bash
 export CORKBOARD_BASE_URL=http://127.0.0.1:8080
 export CORKBOARD_CREDENTIAL=...   # never printed by the CLI
+# For a board-wide monitor view, also set the API operator credential:
+# export CORKBOARD_OPERATOR_CREDENTIAL=...
 
 # Agent tool, JSON stdout
 cargo run -p corkboard-cli --locked -- post \

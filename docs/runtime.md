@@ -79,6 +79,7 @@ Compose stack still run one relay.
 | `KAFKA_BOOTSTRAP_SERVERS` | `localhost:9092` | relay, dispatcher |
 | `KAFKA_TOPIC` | `corkboard.events` | relay, dispatcher |
 | `CORKBOARD_BIND` | `127.0.0.1:8080` | API |
+| `CORKBOARD_OPERATOR_CREDENTIAL` | unset (board-wide monitor reads disabled) | API |
 | `CORKBOARD_SWEEP_INTERVAL_SECS` | `15` (allowed range 10 to 30) | sweeper |
 | `CORKBOARD_RELAY_POLL_INTERVAL_MS` | `500` | relay |
 | `CORKBOARD_RELAY_BATCH_SIZE` | `32` | relay |

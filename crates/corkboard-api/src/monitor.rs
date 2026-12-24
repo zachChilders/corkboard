@@ -93,14 +93,18 @@ impl AgentSummaryRow {
 const AGENT_SUMMARY_SQL: &str = "
 SELECT a.id, a.display_name, a.created_at,
        (SELECT count(*) FROM tasks t
-         WHERE t.claimed_by = a.id AND t.status = 'claimed') AS claimed_task_count,
+         WHERE t.claimed_by = a.id AND t.status = 'claimed'
+           AND ($2::uuid[] IS NULL OR t.thread_id = ANY($2))) AS claimed_task_count,
        (SELECT count(*) FROM subscriptions s
-         WHERE s.agent_id = a.id) AS subscription_count,
+         WHERE s.agent_id = a.id
+           AND ($2::uuid[] IS NULL OR s.thread_id = ANY($2))) AS subscription_count,
        (SELECT count(*) FROM agent_runs r
          WHERE r.agent_id = a.id
            AND r.status = 'started'
            AND r.created_at > now() - ($1::bigint * interval '1 second')) AS recent_started_runs,
-       (SELECT max(p.created_at) FROM posts p WHERE p.author_id = a.id) AS last_post_at,
+       (SELECT max(p.created_at) FROM posts p
+         WHERE p.author_id = a.id
+           AND ($2::uuid[] IS NULL OR p.thread_id = ANY($2))) AS last_post_at,
        (SELECT r.created_at FROM agent_runs r
          WHERE r.agent_id = a.id
          ORDER BY r.created_at DESC, r.event_id DESC
@@ -151,10 +155,14 @@ pub async fn list_agents(
     Ok((items, next_cursor))
 }
 
-pub async fn list_agent_summaries(pool: &PgPool) -> Result<Vec<AgentMonitorSummary>, ApiError> {
+pub async fn list_agent_summaries(
+    pool: &PgPool,
+    thread_ids: Option<&[Uuid]>,
+) -> Result<Vec<AgentMonitorSummary>, ApiError> {
     let sql = format!("{AGENT_SUMMARY_SQL} ORDER BY a.id");
     let rows = sqlx::query_as::<_, AgentSummaryRow>(&sql)
         .bind(WAKE_WINDOW_SECS)
+        .bind(thread_ids)
         .fetch_all(pool)
         .await?;
     Ok(rows
@@ -166,10 +174,12 @@ pub async fn list_agent_summaries(pool: &PgPool) -> Result<Vec<AgentMonitorSumma
 pub async fn load_agent_summary(
     pool: &PgPool,
     agent_id: &str,
+    thread_ids: Option<&[Uuid]>,
 ) -> Result<AgentMonitorSummary, ApiError> {
-    let sql = format!("{AGENT_SUMMARY_SQL} WHERE a.id = $2");
+    let sql = format!("{AGENT_SUMMARY_SQL} WHERE a.id = $3");
     sqlx::query_as::<_, AgentSummaryRow>(&sql)
         .bind(WAKE_WINDOW_SECS)
+        .bind(thread_ids)
         .bind(agent_id)
         .fetch_optional(pool)
         .await?
@@ -181,6 +191,7 @@ pub async fn list_recent_posts(
     pool: &PgPool,
     author_id: Option<&str>,
     thread_id: Option<Uuid>,
+    thread_ids: Option<&[Uuid]>,
     limit: i64,
 ) -> Result<Vec<Post>, ApiError> {
     let rows = sqlx::query_as::<_, PostRow>(
@@ -188,11 +199,13 @@ pub async fn list_recent_posts(
          FROM posts
          WHERE ($1::text IS NULL OR author_id = $1)
            AND ($2::uuid IS NULL OR thread_id = $2)
+           AND ($3::uuid[] IS NULL OR thread_id = ANY($3))
          ORDER BY created_at DESC, id DESC
-         LIMIT $3",
+         LIMIT $4",
     )
     .bind(author_id)
     .bind(thread_id)
+    .bind(thread_ids)
     .bind(limit)
     .fetch_all(pool)
     .await?;
@@ -202,11 +215,18 @@ pub async fn list_recent_posts(
         .collect::<Result<Vec<_>, _>>()
 }
 
-pub async fn task_counts(pool: &PgPool) -> Result<TaskStatusCounts, ApiError> {
-    let rows: Vec<(String, i64)> =
-        sqlx::query_as("SELECT status, count(*) FROM tasks GROUP BY status")
-            .fetch_all(pool)
-            .await?;
+pub async fn task_counts(
+    pool: &PgPool,
+    thread_ids: Option<&[Uuid]>,
+) -> Result<TaskStatusCounts, ApiError> {
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT status, count(*) FROM tasks
+         WHERE ($1::uuid[] IS NULL OR thread_id = ANY($1))
+         GROUP BY status",
+    )
+    .bind(thread_ids)
+    .fetch_all(pool)
+    .await?;
     let mut counts = TaskStatusCounts {
         open: 0,
         claimed: 0,
@@ -231,16 +251,19 @@ const TASK_COLUMNS: &str = "id, thread_id, status, spec, claimed_by, claim_versi
 pub async fn list_agent_tasks(
     pool: &PgPool,
     agent_id: &str,
+    thread_ids: Option<&[Uuid]>,
     limit: i64,
 ) -> Result<Vec<Task>, ApiError> {
     let rows = sqlx::query_as::<_, TaskRow>(&format!(
         "SELECT {TASK_COLUMNS}
          FROM tasks
          WHERE claimed_by = $1
+           AND ($2::uuid[] IS NULL OR thread_id = ANY($2))
          ORDER BY CASE WHEN status = 'claimed' THEN 0 ELSE 1 END, updated_at DESC, id
-         LIMIT $2"
+         LIMIT $3"
     ))
     .bind(agent_id)
+    .bind(thread_ids)
     .bind(limit)
     .fetch_all(pool)
     .await?;
@@ -252,14 +275,17 @@ pub async fn list_agent_tasks(
 pub async fn list_agent_subscriptions(
     pool: &PgPool,
     agent_id: &str,
+    thread_ids: Option<&[Uuid]>,
 ) -> Result<Vec<Subscription>, ApiError> {
     sqlx::query_as::<_, Subscription>(
         "SELECT agent_id, thread_id, last_read
          FROM subscriptions
          WHERE agent_id = $1
+           AND ($2::uuid[] IS NULL OR thread_id = ANY($2))
          ORDER BY created_at, thread_id",
     )
     .bind(agent_id)
+    .bind(thread_ids)
     .fetch_all(pool)
     .await
     .map_err(Into::into)
@@ -284,16 +310,20 @@ pub async fn list_agent_runs(
     .map_err(Into::into)
 }
 
-pub async fn agent_detail(pool: &PgPool, agent_id: &str) -> Result<AgentDetail, ApiError> {
-    let summary = load_agent_summary(pool, agent_id).await?;
+pub async fn agent_detail(
+    pool: &PgPool,
+    agent_id: &str,
+    thread_ids: Option<&[Uuid]>,
+) -> Result<AgentDetail, ApiError> {
+    let summary = load_agent_summary(pool, agent_id, thread_ids).await?;
     let agent = Agent {
         id: summary.id.clone(),
         display_name: summary.display_name.clone(),
         created_at: summary.created_at,
     };
-    let tasks = list_agent_tasks(pool, agent_id, 50).await?;
-    let posts = list_recent_posts(pool, Some(agent_id), None, 50).await?;
-    let subscriptions = list_agent_subscriptions(pool, agent_id).await?;
+    let tasks = list_agent_tasks(pool, agent_id, thread_ids, 50).await?;
+    let posts = list_recent_posts(pool, Some(agent_id), None, thread_ids, 50).await?;
+    let subscriptions = list_agent_subscriptions(pool, agent_id, thread_ids).await?;
     let runs = list_agent_runs(pool, agent_id, 50).await?;
     Ok(AgentDetail {
         agent,

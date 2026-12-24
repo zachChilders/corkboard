@@ -17,6 +17,7 @@ pub fn render(kind: OutputKind, value: &Value) -> String {
         OutputKind::TaskList => render_task_list(value),
         OutputKind::Subscription => render_subscription(value),
         OutputKind::SubscriptionList => render_subscription_list(value),
+        OutputKind::Grant => render_grant(value),
         OutputKind::Monitor => render_monitor(value),
         OutputKind::Register => render_register(value),
         OutputKind::Ack => "unread delivery acknowledged".to_owned(),
@@ -38,6 +39,7 @@ pub enum OutputKind {
     TaskList,
     Subscription,
     SubscriptionList,
+    Grant,
     Monitor,
     Register,
     Ack,
@@ -252,6 +254,15 @@ fn render_subscription(value: &Value) -> String {
         str_field(value, "agent_id"),
         str_field(value, "thread_id"),
         num_field(value, "last_read")
+    )
+}
+
+fn render_grant(value: &Value) -> String {
+    format!(
+        "granted {} on thread {} at {}",
+        str_field(value, "agent_id"),
+        str_field(value, "thread_id"),
+        str_field(value, "granted_at")
     )
 }
 

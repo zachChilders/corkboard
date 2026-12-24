@@ -19,6 +19,7 @@ pub enum EventType {
     TaskFailed,
     TaskReopened,
     SubscriptionChanged,
+    ThreadGranted,
 }
 
 impl EventType {
@@ -35,6 +36,7 @@ impl EventType {
             Self::TaskFailed => "task_failed",
             Self::TaskReopened => "task_reopened",
             Self::SubscriptionChanged => "subscription_changed",
+            Self::ThreadGranted => "thread_granted",
         }
     }
 }
