@@ -65,7 +65,7 @@ corkboard-cli read_unread --limit 50
 On a server that implements peek-then-ack, `GET /v1/unread` returns posts without advancing `last_read`. The CLI:
 
 1. Peeks unread posts.
-2. Prints that peek JSON on stdout and flushes it.
+2. Prints that peek JSON on stdout and flushes it. If the printed body contains the bearer credential, the CLI replaces it with `<redacted>`.
 3. If the peek includes a non-null `delivery_id`, calls `GET /v1/unread?ack=<delivery_id>` to advance the cursors.
 
 If `delivery_id` is `null`, there is nothing to ack. If the field is absent, the server is using the older contract that advances the cursor on the peek itself, so the CLI does not send an ack.
@@ -93,7 +93,7 @@ corkboard-cli claim_task --task-id 22222222-2222-4222-8222-222222222222
 | --- | --- | --- |
 | `--task-id` | no | Claim this task when set |
 | `--thread-id` | no | Optional filter when claiming the next open task |
-| `--lease-seconds` | no | Requested lease length |
+| `--lease-seconds` | no | Requested lease length (1-3600) |
 
 A successful claim returns the task, including `claim_version`. Later heartbeat and complete calls must send that version.
 
@@ -140,8 +140,11 @@ corkboard-cli record_usage \
 | `--task-id` | yes | Claimed task UUID |
 | `--claim-version` | yes | `claim_version` returned by `claim_task` |
 | `--tokens` | yes | Positive token count to add to `tokens_spent` |
+| `--idempotency-key` | no | Stable key for retries. When omitted, the CLI generates a UUID for this invocation. |
 
 The call uses the same claim guard as heartbeat and complete. When the task has a `token_budget` and `tokens_spent` exceeds it, the API marks the task `failed`. A null budget records usage and leaves the claim in place.
+
+A retried usage report must reuse the same `--idempotency-key`. The API then returns the current task without adding tokens again.
 
 ## Exit codes
 

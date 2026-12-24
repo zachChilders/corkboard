@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 
 use clap::{Parser, Subcommand, ValueEnum};
-use corkboard_core::PostKind;
+use corkboard_core::{MAX_LEASE_SECS, PostKind};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -140,7 +140,7 @@ pub struct ClaimTaskArgs {
     /// Optional thread filter when claiming the next open task
     #[arg(long)]
     pub thread_id: Option<Uuid>,
-    /// Requested lease length in seconds
+    /// Requested lease length in seconds (1-3600)
     #[arg(long)]
     pub lease_seconds: Option<u32>,
 }
@@ -159,7 +159,7 @@ pub struct HeartbeatArgs {
     /// claim_version returned by claim_task
     #[arg(long)]
     pub claim_version: i32,
-    /// Requested lease length in seconds
+    /// Requested lease length in seconds (1-3600)
     #[arg(long)]
     pub lease_seconds: Option<u32>,
 }
@@ -188,6 +188,11 @@ pub struct RecordUsageArgs {
     /// Tokens to add to tokens_spent
     #[arg(long)]
     pub tokens: i32,
+    /// Caller-supplied key so a retried report does not count tokens twice.
+    /// When omitted, the CLI generates a UUID for this invocation. Reuse the
+    /// same key when retrying.
+    #[arg(long)]
+    pub idempotency_key: Option<String>,
 }
 
 /// Parse arguments, run the selected command, and return JSON plus an exit code.
@@ -267,7 +272,7 @@ fn execute(cli: Cli) -> Result<ExecuteOk, CliError> {
     let client = BoardClient::new(cli.base_url, credential)?;
     match cli.command {
         Command::Post(args) => post(&client, args).map(ExecuteOk::Json),
-        Command::ReadUnread(args) => read_unread(&client, args),
+        Command::ReadUnread(args) => read_unread(&client, args, credential),
         Command::ClaimTask(args) => claim_task(&client, args).map(ExecuteOk::Json),
         Command::Heartbeat(args) => heartbeat(&client, args).map(ExecuteOk::Json),
         Command::CompleteTask(args) => complete_task(&client, args).map(ExecuteOk::Json),
@@ -298,7 +303,11 @@ fn post(client: &BoardClient, args: PostArgs) -> Result<Value, CliError> {
     )
 }
 
-fn read_unread(client: &BoardClient, args: ReadUnreadArgs) -> Result<ExecuteOk, CliError> {
+fn read_unread(
+    client: &BoardClient,
+    args: ReadUnreadArgs,
+    credential: &str,
+) -> Result<ExecuteOk, CliError> {
     let mut query = Vec::new();
     if let Some(limit) = args.limit {
         if !(1..=200).contains(&limit) {
@@ -308,7 +317,7 @@ fn read_unread(client: &BoardClient, args: ReadUnreadArgs) -> Result<ExecuteOk, 
     }
 
     let peek = client.get("/v1/unread", &query)?;
-    print_json_now(&peek)?;
+    print_json_now(&peek, credential)?;
 
     if let Some(delivery_id) = delivery_id_to_ack(&peek)? {
         client
@@ -329,18 +338,17 @@ fn delivery_id_to_ack(peek: &Value) -> Result<Option<String>, CliError> {
     }
 }
 
-fn print_json_now(value: &Value) -> Result<(), CliError> {
+fn print_json_now(value: &Value, credential: &str) -> Result<(), CliError> {
     let mut stdout = io::stdout();
-    writeln!(stdout, "{}", to_stdout_json(value))
+    let line = redact_credential(to_stdout_json(value), Some(credential));
+    writeln!(stdout, "{line}")
         .and_then(|_| stdout.flush())
         .map_err(|err| CliError::internal(format!("failed to write unread posts: {err}")))
 }
 
 fn claim_task(client: &BoardClient, args: ClaimTaskArgs) -> Result<Value, CliError> {
-    if let Some(lease_seconds) = args.lease_seconds
-        && lease_seconds < 1
-    {
-        return Err(CliError::usage("lease_seconds must be at least 1"));
+    if let Some(lease_seconds) = args.lease_seconds {
+        validate_lease_seconds(lease_seconds)?;
     }
 
     let mut body = Map::new();
@@ -360,10 +368,8 @@ fn heartbeat(client: &BoardClient, args: HeartbeatArgs) -> Result<Value, CliErro
     if args.claim_version < 0 {
         return Err(CliError::usage("claim_version must be at least 0"));
     }
-    if let Some(lease_seconds) = args.lease_seconds
-        && lease_seconds < 1
-    {
-        return Err(CliError::usage("lease_seconds must be at least 1"));
+    if let Some(lease_seconds) = args.lease_seconds {
+        validate_lease_seconds(lease_seconds)?;
     }
 
     let mut body = Map::new();
@@ -375,6 +381,16 @@ fn heartbeat(client: &BoardClient, args: HeartbeatArgs) -> Result<Value, CliErro
         &format!("/v1/tasks/{}/heartbeat", args.task_id),
         &Value::Object(body),
     )
+}
+
+fn validate_lease_seconds(lease_seconds: u32) -> Result<(), CliError> {
+    let max = u32::try_from(MAX_LEASE_SECS).unwrap_or(u32::MAX);
+    if !(1..=max).contains(&lease_seconds) {
+        return Err(CliError::usage(format!(
+            "lease_seconds must be between 1 and {MAX_LEASE_SECS}"
+        )));
+    }
+    Ok(())
 }
 
 fn complete_task(client: &BoardClient, args: CompleteTaskArgs) -> Result<Value, CliError> {
@@ -405,10 +421,18 @@ fn record_usage(client: &BoardClient, args: RecordUsageArgs) -> Result<Value, Cl
     if args.tokens < 1 {
         return Err(CliError::usage("tokens must be at least 1"));
     }
+    let idempotency_key = match args.idempotency_key {
+        Some(key) if !key.trim().is_empty() => key.trim().to_owned(),
+        Some(_) => {
+            return Err(CliError::usage("idempotency_key must be non-empty"));
+        }
+        None => Uuid::new_v4().to_string(),
+    };
 
     let body = json!({
         "claim_version": args.claim_version,
         "tokens": args.tokens,
+        "idempotency_key": idempotency_key,
     });
     client.post(&format!("/v1/tasks/{}/usage", args.task_id), &body)
 }

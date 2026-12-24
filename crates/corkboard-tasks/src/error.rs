@@ -17,10 +17,14 @@ pub enum TaskError {
     NoClaimableTask,
     /// Heartbeat, complete, or fail updated zero rows. The caller lost the claim.
     LostClaim { task_id: TaskId },
-    /// `lease_seconds` was present and less than 1.
+    /// `lease_seconds` was outside `1 ..= MAX_LEASE_SECS`.
     InvalidLeaseSeconds { lease_seconds: i64 },
     /// `tokens` was present and less than 1.
     InvalidTokens { tokens: i32 },
+    /// `idempotency_key` was empty.
+    InvalidIdempotencyKey,
+    /// The same `idempotency_key` was reused with a different token count.
+    IdempotencyConflict { idempotency_key: String },
     /// Adding `tokens` would overflow `tokens_spent`.
     TokenOverflow,
     /// The agent id was empty.
@@ -45,10 +49,21 @@ impl fmt::Display for TaskError {
                 write!(f, "stale or lost claim for task {task_id}")
             }
             Self::InvalidLeaseSeconds { lease_seconds } => {
-                write!(f, "lease_seconds must be at least 1, got {lease_seconds}")
+                write!(
+                    f,
+                    "lease_seconds must be between 1 and {}, got {lease_seconds}",
+                    corkboard_core::MAX_LEASE_SECS
+                )
             }
             Self::InvalidTokens { tokens } => {
                 write!(f, "tokens must be at least 1, got {tokens}")
+            }
+            Self::InvalidIdempotencyKey => write!(f, "idempotency_key must be non-empty"),
+            Self::IdempotencyConflict { idempotency_key } => {
+                write!(
+                    f,
+                    "idempotency_key {idempotency_key} was already used with a different tokens value"
+                )
             }
             Self::TokenOverflow => write!(f, "tokens_spent would overflow"),
             Self::InvalidAgentId => write!(f, "agent id must be non-empty"),

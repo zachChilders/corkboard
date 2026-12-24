@@ -1,7 +1,7 @@
 //! Claim, heartbeat, complete, and fail tests against Postgres.
 
 use corkboard_core::{Task, TaskStatus};
-use corkboard_db::{connect, migrate};
+use corkboard_db::{connect, database_url_for_tests, migrate};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -22,7 +22,7 @@ struct StoredTask {
 }
 
 async fn pool_from_env() -> Option<PgPool> {
-    let url = std::env::var("DATABASE_URL").ok()?;
+    let url = database_url_for_tests()?;
     let pool = connect(&url).await.expect("connect to DATABASE_URL");
     migrate(&pool).await.expect("apply migrations");
     Some(pool)
@@ -609,7 +609,7 @@ async fn record_usage_increments_tokens_spent() {
         .expect("claim");
     assert_eq!(claimed.tokens_spent, 0);
 
-    let recorded = record_usage(&pool, &agent, guard(&claimed), 12)
+    let recorded = record_usage(&pool, &agent, guard(&claimed), 12, "usage-1")
         .await
         .expect("record usage");
     assert_eq!(recorded.status, TaskStatus::Claimed);
@@ -634,13 +634,13 @@ async fn record_usage_fails_task_that_exceeds_token_budget() {
         .await
         .expect("claim");
 
-    let at_budget = record_usage(&pool, &agent, guard(&claimed), 10)
+    let at_budget = record_usage(&pool, &agent, guard(&claimed), 10, "budget-1")
         .await
         .expect("spend exactly the budget");
     assert_eq!(at_budget.status, TaskStatus::Claimed);
     assert_eq!(at_budget.tokens_spent, 10);
 
-    let exceeded = record_usage(&pool, &agent, guard(&claimed), 1)
+    let exceeded = record_usage(&pool, &agent, guard(&claimed), 1, "budget-2")
         .await
         .expect("exceeding the budget still records usage");
     assert_eq!(exceeded.status, TaskStatus::Failed);
@@ -681,7 +681,7 @@ async fn null_token_budget_records_usage_and_keeps_the_claim() {
         .expect("claim");
     assert_eq!(claimed.token_budget, None);
 
-    let recorded = record_usage(&pool, &agent, guard(&claimed), 1_000)
+    let recorded = record_usage(&pool, &agent, guard(&claimed), 1_000, "null-budget-1")
         .await
         .expect("null budget still records usage");
     assert_eq!(recorded.status, TaskStatus::Claimed);
@@ -693,6 +693,68 @@ async fn null_token_budget_records_usage_and_keeps_the_claim() {
         .expect("null budget claim remains valid");
     assert_eq!(beat.status, TaskStatus::Claimed);
     assert_eq!(beat.tokens_spent, 1_000);
+}
+
+#[tokio::test]
+async fn record_usage_retry_with_the_same_key_does_not_double_count() {
+    let Some(pool) = pool_from_env().await else {
+        eprintln!(
+            "skipping record_usage_retry_with_the_same_key_does_not_double_count: DATABASE_URL is not set"
+        );
+        return;
+    };
+
+    let agent = unique_agent_id("agent-usage-idem");
+    insert_agent(&pool, &agent).await;
+    let thread_id = insert_thread(&pool, &agent).await;
+    let task_id = insert_open_task_with_budget(&pool, thread_id, Some(50)).await;
+    let claimed = claim_task(&pool, &agent, ClaimTarget::Task(task_id), None)
+        .await
+        .expect("claim");
+
+    let first = record_usage(&pool, &agent, guard(&claimed), 12, "retry-key")
+        .await
+        .expect("first usage report");
+    assert_eq!(first.tokens_spent, 12);
+
+    let replay = record_usage(&pool, &agent, guard(&claimed), 12, "retry-key")
+        .await
+        .expect("retried usage report");
+    assert_eq!(replay.tokens_spent, 12, "retry must not add tokens again");
+
+    let conflict = record_usage(&pool, &agent, guard(&claimed), 13, "retry-key")
+        .await
+        .expect_err("same key with different tokens");
+    assert!(
+        matches!(conflict, TaskError::IdempotencyConflict { .. }),
+        "got {conflict:?}"
+    );
+}
+
+#[tokio::test]
+async fn lease_seconds_above_the_maximum_is_rejected() {
+    let Some(pool) = pool_from_env().await else {
+        eprintln!("skipping lease_seconds_above_the_maximum_is_rejected: DATABASE_URL is not set");
+        return;
+    };
+
+    let agent = unique_agent_id("agent-lease-max");
+    insert_agent(&pool, &agent).await;
+    let thread_id = insert_thread(&pool, &agent).await;
+    let task_id = insert_open_task(&pool, thread_id).await;
+
+    let too_long = claim_task(
+        &pool,
+        &agent,
+        ClaimTarget::Task(task_id),
+        Some(corkboard_core::MAX_LEASE_SECS + 1),
+    )
+    .await
+    .expect_err("lease above the maximum");
+    assert!(
+        matches!(too_long, TaskError::InvalidLeaseSeconds { .. }),
+        "got {too_long:?}"
+    );
 }
 
 #[test]

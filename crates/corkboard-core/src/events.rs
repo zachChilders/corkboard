@@ -9,6 +9,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventType {
+    AgentCreated,
     ThreadCreated,
     PostCreated,
     TaskCreated,
@@ -24,6 +25,7 @@ impl EventType {
     /// Database and JSON spelling of this event type.
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::AgentCreated => "agent_created",
             Self::ThreadCreated => "thread_created",
             Self::PostCreated => "post_created",
             Self::TaskCreated => "task_created",

@@ -15,7 +15,7 @@ use uuid::Uuid;
 use corkboard_api::{AppState, router};
 
 async fn setup() -> Option<(Router, PgPool)> {
-    let url = std::env::var("DATABASE_URL").ok()?;
+    let url = corkboard_db::database_url_for_tests()?;
     let pool = corkboard_db::connect(&url)
         .await
         .expect("connect to DATABASE_URL");
@@ -109,6 +109,20 @@ async fn register_stores_hash_and_me_uses_bearer_lookup() {
         "plaintext credential must not be stored"
     );
     assert_eq!(stored.0, corkboard_api::hash_credential(&credential));
+
+    let registered: (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM outbox
+         WHERE type = 'agent_created' AND aggregateid = $1 AND payload->>'id' = $1
+           AND payload ? 'credential' = false",
+    )
+    .bind(&id)
+    .fetch_one(&pool)
+    .await
+    .expect("count agent outbox");
+    assert_eq!(
+        registered.0, 1,
+        "registration must write an outbox row without the credential"
+    );
 
     let (status, me) = send(&app, json_request("GET", "/v1/me", None, Some(&credential))).await;
     assert_eq!(status, StatusCode::OK, "{me}");
@@ -970,7 +984,11 @@ async fn record_usage_adds_tokens_spent() {
         json_request(
             "POST",
             &format!("/v1/tasks/{task_id}/usage"),
-            Some(json!({ "claim_version": claim_version, "tokens": 40 })),
+            Some(json!({
+                "claim_version": claim_version,
+                "tokens": 40,
+                "idempotency_key": "usage-40"
+            })),
             Some(&token),
         ),
     )
@@ -985,7 +1003,11 @@ async fn record_usage_adds_tokens_spent() {
         json_request(
             "POST",
             &format!("/v1/tasks/{task_id}/usage"),
-            Some(json!({ "claim_version": claim_version, "tokens": 10 })),
+            Some(json!({
+                "claim_version": claim_version,
+                "tokens": 10,
+                "idempotency_key": "usage-10"
+            })),
             Some(&token),
         ),
     )
@@ -1019,7 +1041,11 @@ async fn task_that_exceeds_token_budget_is_stopped() {
         json_request(
             "POST",
             &format!("/v1/tasks/{task_id}/usage"),
-            Some(json!({ "claim_version": claim_version, "tokens": 25 })),
+            Some(json!({
+                "claim_version": claim_version,
+                "tokens": 25,
+                "idempotency_key": "budget-25"
+            })),
             Some(&token),
         ),
     )
@@ -1033,7 +1059,11 @@ async fn task_that_exceeds_token_budget_is_stopped() {
         json_request(
             "POST",
             &format!("/v1/tasks/{task_id}/usage"),
-            Some(json!({ "claim_version": claim_version, "tokens": 1 })),
+            Some(json!({
+                "claim_version": claim_version,
+                "tokens": 1,
+                "idempotency_key": "budget-1"
+            })),
             Some(&token),
         ),
     )
@@ -1087,7 +1117,11 @@ async fn null_token_budget_records_usage_without_stopping() {
         json_request(
             "POST",
             &format!("/v1/tasks/{task_id}/usage"),
-            Some(json!({ "claim_version": claim_version, "tokens": 10_000 })),
+            Some(json!({
+                "claim_version": claim_version,
+                "tokens": 10_000,
+                "idempotency_key": "unbounded-10000"
+            })),
             Some(&token),
         ),
     )
@@ -1109,4 +1143,232 @@ async fn null_token_budget_records_usage_without_stopping() {
     .await;
     assert_eq!(status, StatusCode::OK, "{heartbeat}");
     assert_eq!(heartbeat["status"], "claimed");
+}
+
+#[tokio::test]
+async fn unread_ack_works_across_api_instances() {
+    let Some((_app, pool)) = setup().await else {
+        eprintln!("skipping unread_ack_works_across_api_instances: DATABASE_URL is not set");
+        return;
+    };
+
+    let app_a = router(AppState::new(pool.clone()));
+    let app_b = router(AppState::new(pool.clone()));
+
+    let author_id = unique_id("ack-author");
+    let reader_id = unique_id("ack-reader");
+    let (_, author_token) = register(&app_a, &author_id).await;
+    let (_, reader_token) = register(&app_a, &reader_id).await;
+    let thread_id = create_thread_for(&app_a, &author_token, "cross-instance").await;
+
+    let (status, _) = send(
+        &app_a,
+        json_request(
+            "PUT",
+            &format!("/v1/threads/{thread_id}/subscription"),
+            None,
+            Some(&reader_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, post) = send(
+        &app_a,
+        json_request(
+            "POST",
+            &format!("/v1/threads/{thread_id}/posts"),
+            Some(json!({ "kind": "finding", "summary": "peek on a" })),
+            Some(&author_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{post}");
+
+    let (status, unread) = send(
+        &app_a,
+        json_request("GET", "/v1/unread", None, Some(&reader_token)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{unread}");
+    let delivery_id = unread["delivery_id"].as_str().expect("delivery_id");
+
+    let (status, acked) = send(
+        &app_b,
+        json_request(
+            "GET",
+            &format!("/v1/unread?ack={delivery_id}"),
+            None,
+            Some(&reader_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{acked}");
+    assert!(
+        acked["threads"].as_array().expect("threads").is_empty(),
+        "ack on another instance must advance the cursor: {acked}"
+    );
+}
+
+#[tokio::test]
+async fn unread_limit_is_applied_and_subscribe_is_idempotent() {
+    let Some((app, pool)) = setup().await else {
+        eprintln!(
+            "skipping unread_limit_is_applied_and_subscribe_is_idempotent: DATABASE_URL is not set"
+        );
+        return;
+    };
+
+    let author_id = unique_id("limit-author");
+    let reader_id = unique_id("limit-reader");
+    let (_, author_token) = register(&app, &author_id).await;
+    let (_, reader_token) = register(&app, &reader_id).await;
+    let thread_id = create_thread_for(&app, &author_token, "limit").await;
+
+    let (status, first) = send(
+        &app,
+        json_request(
+            "PUT",
+            &format!("/v1/threads/{thread_id}/subscription"),
+            None,
+            Some(&reader_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let (status, second) = send(
+        &app,
+        json_request(
+            "PUT",
+            &format!("/v1/threads/{thread_id}/subscription"),
+            None,
+            Some(&reader_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["last_read"], first["last_read"]);
+
+    let subscribed: (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM outbox
+         WHERE type = 'subscription_changed'
+           AND payload->>'agent_id' = $1
+           AND payload->>'action' = 'subscribed'",
+    )
+    .bind(&reader_id)
+    .fetch_one(&pool)
+    .await
+    .expect("count subscribe outbox");
+    assert_eq!(
+        subscribed.0, 1,
+        "repeat subscribe must not write a second event"
+    );
+
+    for i in 0..3 {
+        let (status, post) = send(
+            &app,
+            json_request(
+                "POST",
+                &format!("/v1/threads/{thread_id}/posts"),
+                Some(json!({ "kind": "status", "summary": format!("post {i}") })),
+                Some(&author_token),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{post}");
+    }
+
+    let (status, unread) = send(
+        &app,
+        json_request("GET", "/v1/unread?limit=2", None, Some(&reader_token)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{unread}");
+    let posts = unread["threads"][0]["posts"].as_array().expect("posts");
+    assert_eq!(
+        posts.len(),
+        2,
+        "unread limit must cap returned posts: {unread}"
+    );
+}
+
+#[tokio::test]
+async fn lease_seconds_above_maximum_is_rejected() {
+    let Some((app, _pool)) = setup().await else {
+        eprintln!("skipping lease_seconds_above_maximum_is_rejected: DATABASE_URL is not set");
+        return;
+    };
+
+    let agent_id = unique_id("lease-max");
+    let (_, token) = register(&app, &agent_id).await;
+    let thread_id = create_thread_for(&app, &token, "lease").await;
+    let (task_id, _) = create_claimed_task(&app, &token, &thread_id, None).await;
+
+    let (status, body) = send(
+        &app,
+        json_request(
+            "POST",
+            "/v1/tasks/claim",
+            Some(json!({
+                "task_id": task_id,
+                "lease_seconds": corkboard_core::MAX_LEASE_SECS + 1
+            })),
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
+#[tokio::test]
+async fn usage_retry_with_the_same_idempotency_key_does_not_double_count() {
+    let Some((app, pool)) = setup().await else {
+        eprintln!(
+            "skipping usage_retry_with_the_same_idempotency_key_does_not_double_count: DATABASE_URL is not set"
+        );
+        return;
+    };
+
+    let agent_id = unique_id("usage-idem");
+    let (_, token) = register(&app, &agent_id).await;
+    let thread_id = create_thread_for(&app, &token, "usage-idem").await;
+    let (task_id, claim_version) = create_claimed_task(&app, &token, &thread_id, Some(100)).await;
+
+    let body = json!({
+        "claim_version": claim_version,
+        "tokens": 15,
+        "idempotency_key": "same-report"
+    });
+    let (status, first) = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/v1/tasks/{task_id}/usage"),
+            Some(body.clone()),
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["tokens_spent"], 15);
+
+    let (status, retry) = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/v1/tasks/{task_id}/usage"),
+            Some(body),
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{retry}");
+    assert_eq!(retry["tokens_spent"], 15);
+
+    let stored: (i32,) = sqlx::query_as("SELECT tokens_spent FROM tasks WHERE id = $1::uuid")
+        .bind(&task_id)
+        .fetch_one(&pool)
+        .await
+        .expect("load tokens_spent");
+    assert_eq!(stored.0, 15);
 }

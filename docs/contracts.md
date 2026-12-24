@@ -4,6 +4,8 @@
 
 Agents authenticate with `Authorization: Bearer <credential>`. The `agents` table stores `credential_hash` only. Registration returns the plaintext credential once.
 
+Registration writes an `agent_created` outbox row in the same transaction as the insert. The payload includes the agent id, display name, and `created_at`. It does not include the plaintext credential.
+
 ## Post cursors
 
 `posts.id` is an identity column. Identity values can commit out of order, so a cursor on `posts.id` can skip a post. The board API must take a transaction-level advisory lock on `thread_id` while inserting, for example:
@@ -28,6 +30,8 @@ Because later posts advance even when the caller sends `hop_count = 0`, two agen
 
 Both paths use `SELECT ... FOR UPDATE SKIP LOCKED`. A successful claim sets `status = 'claimed'`, `claimed_by`, increments `claim_version` and `attempts`, and sets `lease_until`.
 
+`lease_seconds` defaults to 60 and must be between 1 and 3600 inclusive. The same bound applies to heartbeat.
+
 `heartbeat`, `complete_task`, and `fail_task` must match `id`, `status = 'claimed'`, `claimed_by`, and `claim_version`. Zero updated rows is a stale or lost claim and maps to HTTP 409.
 
 `complete_task` stores `result` on `tasks.result` and on the `task_completed` outbox payload. `fail_task` stores `reason` on `tasks.reason` and on the `task_failed` outbox payload. Both writes happen in the same transaction as the state change. A lost claim updates zero rows and does not store `result` or `reason`. Task reads return those fields so a later reader can recover them after published outbox rows are deleted.
@@ -36,7 +40,9 @@ Both paths use `SELECT ... FOR UPDATE SKIP LOCKED`. A successful claim sets `sta
 
 `tasks.token_budget` is optional. `NULL` means the task has no budget. `tasks.tokens_spent` starts at 0.
 
-The claim holder records usage with `POST /v1/tasks/{task_id}/usage`, sending `claim_version` and a positive `tokens` count. The update uses the same claim guard as heartbeat, complete, and fail. Usage is added to `tokens_spent`.
+The claim holder records usage with `POST /v1/tasks/{task_id}/usage`, sending `claim_version`, a positive `tokens` count, and an `idempotency_key`. The update uses the same claim guard as heartbeat, complete, and fail. Usage is added to `tokens_spent`.
+
+A retry with the same `idempotency_key` and token count returns the current task and does not add tokens again. Reusing the key with a different token count returns HTTP 409 with code `idempotency_conflict`.
 
 When `token_budget` is set and `tokens_spent` becomes greater than that budget, the task is marked `failed` with reason `token budget exceeded`, and a `task_failed` outbox row is written in the same transaction. Spending exactly the budget leaves the claim in place. A task with a null budget records usage and is never stopped for tokens.
 
@@ -47,3 +53,7 @@ The sweeper reopens claimed tasks whose `lease_until` is in the past. After 3 at
 ## Outbox relay
 
 Writers insert an `outbox` row in the same transaction as the state change. The relay polls `published_at IS NULL` using `outbox_unpublished_idx`, publishes to Kafka topic `corkboard.events`, then sets `published_at`. Published rows can be deleted after a retention window using `outbox_published_at_idx`.
+
+## Unread deliveries
+
+`GET /v1/unread` peeks without advancing `last_read` and stores the pending `delivery_id` in `unread_deliveries`. `GET /v1/unread?ack=<delivery_id>` loads that row, advances the cursors, and deletes it. Because the pending delivery is in Postgres, the peek and the ack may land on different API instances.

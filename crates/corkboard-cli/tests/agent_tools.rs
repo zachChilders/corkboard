@@ -303,6 +303,42 @@ fn post_sends_finding_and_prints_created_post() {
 }
 
 #[test]
+fn read_unread_redacts_credential_in_printed_posts() {
+    let unread = json!({
+        "threads": [{
+            "thread_id": THREAD_ID,
+            "posts": [{
+                "id": 7,
+                "thread_id": THREAD_ID,
+                "author_id": "agent-1",
+                "kind": "finding",
+                "summary": format!("leaked {CREDENTIAL}"),
+                "artifact_url": null,
+                "hop_count": 0,
+                "created_at": "2026-12-24T00:00:00Z"
+            }],
+            "last_read": 0
+        }],
+        "delivery_id": null
+    });
+    let api = MockApi::start({
+        let unread = unread.clone();
+        move |_| MockResponse {
+            status: 200,
+            body: unread.clone(),
+        }
+    });
+
+    let (code, stdout, stderr) = run_cli(&api.base_url, &["read_unread"]);
+    assert_eq!(code, EXIT_OK, "stderr={stderr} stdout={stdout}");
+    assert_credential_not_printed(&stdout, &stderr);
+    assert!(
+        stdout.contains("<redacted>"),
+        "printed unread posts must redact the credential: {stdout}"
+    );
+}
+
+#[test]
 fn read_unread_gets_unread_posts() {
     let unread = json!({
         "threads": [{
@@ -572,7 +608,42 @@ fn record_usage_sends_claim_version_and_tokens() {
     let body: Value = serde_json::from_str(&api.last_request().body).expect("usage body");
     assert_eq!(body["claim_version"], 3);
     assert_eq!(body["tokens"], 40);
+    assert!(
+        body["idempotency_key"]
+            .as_str()
+            .is_some_and(|key| !key.is_empty()),
+        "usage reports must send an idempotency_key: {body}"
+    );
     assert_bearer(&api.last_request());
+}
+
+#[test]
+fn record_usage_reuses_caller_idempotency_key() {
+    let api = MockApi::start(|request| {
+        assert_eq!(request.path, format!("/v1/tasks/{TASK_ID}/usage"));
+        MockResponse {
+            status: 200,
+            body: sample_task("claimed"),
+        }
+    });
+
+    let (code, stdout, stderr) = run_cli(
+        &api.base_url,
+        &[
+            "record_usage",
+            "--task-id",
+            TASK_ID,
+            "--claim-version",
+            "3",
+            "--tokens",
+            "40",
+            "--idempotency-key",
+            "retry-1",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "stderr={stderr} stdout={stdout}");
+    let body: Value = serde_json::from_str(&api.last_request().body).expect("usage body");
+    assert_eq!(body["idempotency_key"], "retry-1");
 }
 
 #[test]

@@ -92,13 +92,18 @@ pub async fn heartbeat(
 /// reason [`corkboard_core::TOKEN_BUDGET_EXCEEDED_REASON`]. A null budget
 /// records usage and leaves the claim in place. Zero updated rows is
 /// [`TaskError::LostClaim`].
+///
+/// `idempotency_key` makes a retried report safe: the same key and token
+/// count returns the current task without adding tokens again. Reusing the
+/// key with a different count is [`TaskError::IdempotencyConflict`].
 pub async fn record_usage(
     pool: &PgPool,
     agent_id: &str,
     guard: ClaimGuard,
     tokens: i32,
+    idempotency_key: &str,
 ) -> Result<Task, TaskError> {
-    store::record_usage(pool, agent_id, guard, tokens).await
+    store::record_usage(pool, agent_id, guard, tokens, idempotency_key).await
 }
 
 /// Mark a claimed task done.

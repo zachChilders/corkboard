@@ -10,13 +10,16 @@
 //! comments in `corkboard-db` migrations.
 //!
 //! Unread reads use an at-least-once peek-then-ack cursor so a dropped
-//! `GET /v1/unread` response cannot permanently hide posts. See [`routes`].
+//! `GET /v1/unread` response cannot permanently hide posts. Pending
+//! deliveries are stored in Postgres so an ack can land on another API
+//! instance. See [`routes`].
 //!
 //! Claim, heartbeat, usage, complete, and fail HTTP routes call `corkboard-tasks`.
 //! A lost or stale claim maps to HTTP 409.
 //!
 //! Post inserts enforce `MAX_HOP_LIMIT` using `posts.hop_count`. Usage
 //! recording stops a task whose `tokens_spent` exceeds `token_budget`.
+//! Usage reports require `idempotency_key` so a retry does not count twice.
 
 mod auth;
 mod error;

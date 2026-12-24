@@ -1,5 +1,7 @@
 //! Blocking HTTP client for the board API. Talks HTTP only.
 
+use std::time::Duration;
+
 use reqwest::blocking::Client;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use reqwest::{Method, StatusCode};
@@ -9,6 +11,12 @@ use crate::error::CliError;
 
 /// Default board API origin from the OpenAPI `servers` list.
 pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:8080";
+
+/// Whole-request timeout for board API calls.
+pub const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// TCP connect timeout for board API calls.
+pub const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Authenticated HTTP client. The credential is never included in `Debug`.
 pub struct BoardClient {
@@ -33,6 +41,8 @@ impl BoardClient {
     ) -> Result<Self, CliError> {
         let http = Client::builder()
             .user_agent(concat!("corkboard-cli/", env!("CARGO_PKG_VERSION")))
+            .timeout(HTTP_TIMEOUT)
+            .connect_timeout(HTTP_CONNECT_TIMEOUT)
             .build()
             .map_err(|err| CliError::internal(format!("failed to build HTTP client: {err}")))?;
         Ok(Self {
@@ -121,5 +131,12 @@ mod tests {
             trim_base_url("http://127.0.0.1:8080/".to_owned()),
             "http://127.0.0.1:8080"
         );
+    }
+
+    #[test]
+    fn http_timeouts_are_bounded() {
+        assert_eq!(HTTP_TIMEOUT, Duration::from_secs(30));
+        assert_eq!(HTTP_CONNECT_TIMEOUT, Duration::from_secs(10));
+        BoardClient::new(DEFAULT_BASE_URL, "test-credential").expect("client builds with timeouts");
     }
 }

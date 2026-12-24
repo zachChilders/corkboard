@@ -124,8 +124,18 @@ async fn create_agent(
         Err(error) => return Err(error.into()),
     };
 
-    // Registration has no EventType in corkboard-core, so there is no outbox
-    // event to write. The insert still commits alone.
+    insert_outbox(
+        &mut tx,
+        "agent",
+        &row.id,
+        EventType::AgentCreated,
+        json!({
+            "id": row.id,
+            "display_name": row.display_name,
+            "created_at": row.created_at,
+        }),
+    )
+    .await?;
     tx.commit().await?;
 
     Ok((
@@ -383,20 +393,18 @@ async fn read_unread(
          FROM subscriptions s
          JOIN posts p ON p.thread_id = s.thread_id AND p.id > s.last_read
          WHERE s.agent_id = $1
-         ORDER BY s.created_at, s.thread_id, p.id",
+         ORDER BY s.created_at, s.thread_id, p.id
+         LIMIT $2",
     )
     .bind(&agent.id)
+    .bind(limit)
     .fetch_all(&state.pool)
     .await?;
 
     let mut threads: Vec<UnreadThread> = Vec::new();
     let mut high_water: HashMap<Uuid, i64> = HashMap::new();
-    let mut remaining = limit;
 
     for row in rows {
-        if remaining == 0 {
-            break;
-        }
         let last_read = row.last_read;
         let post = Post::try_from(PostRow {
             id: row.id,
@@ -426,15 +434,14 @@ async fn read_unread(
                 last_read,
             });
         }
-        remaining -= 1;
     }
 
     let delivery_id = if high_water.is_empty() {
-        state.clear_pending(&agent.id);
+        clear_pending(&state, &agent.id).await?;
         None
     } else {
         let id = Uuid::new_v4();
-        state.store_pending(&agent.id, PendingDelivery { id, high_water });
+        store_pending(&state, &agent.id, PendingDelivery { id, high_water }).await?;
         Some(id)
     };
 
@@ -458,8 +465,9 @@ struct UnreadPostRow {
 }
 
 async fn acknowledge_delivery(state: &AppState, agent_id: &str, ack: Uuid) -> Result<(), ApiError> {
-    let pending = state
-        .pending_delivery(agent_id)
+    let mut tx = state.pool.begin().await?;
+    let pending = load_pending_for_update(&mut tx, agent_id).await?;
+    let pending = pending
         .ok_or_else(|| ApiError::conflict("stale_delivery", "no unread delivery to acknowledge"))?;
     if pending.id != ack {
         return Err(ApiError::conflict(
@@ -468,7 +476,6 @@ async fn acknowledge_delivery(state: &AppState, agent_id: &str, ack: Uuid) -> Re
         ));
     }
 
-    let mut tx = state.pool.begin().await?;
     for (thread_id, high_water) in &pending.high_water {
         let updated = sqlx::query(
             "UPDATE subscriptions
@@ -497,9 +504,68 @@ async fn acknowledge_delivery(state: &AppState, agent_id: &str, ack: Uuid) -> Re
             .await?;
         }
     }
+    sqlx::query("DELETE FROM unread_deliveries WHERE agent_id = $1")
+        .bind(agent_id)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
-    state.clear_pending(agent_id);
     Ok(())
+}
+
+async fn load_pending_for_update(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    agent_id: &str,
+) -> Result<Option<PendingDelivery>, ApiError> {
+    let row: Option<(Uuid, serde_json::Value)> = sqlx::query_as(
+        "SELECT delivery_id, high_water
+         FROM unread_deliveries
+         WHERE agent_id = $1
+         FOR UPDATE",
+    )
+    .bind(agent_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    row.map(|(id, high_water)| decode_pending(id, high_water))
+        .transpose()
+}
+
+async fn store_pending(
+    state: &AppState,
+    agent_id: &str,
+    delivery: PendingDelivery,
+) -> Result<(), ApiError> {
+    let high_water = serde_json::to_value(&delivery.high_water).map_err(|error| {
+        ApiError::internal(format!("failed to encode unread delivery: {error}"))
+    })?;
+    sqlx::query(
+        "INSERT INTO unread_deliveries (agent_id, delivery_id, high_water)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (agent_id) DO UPDATE
+         SET delivery_id = EXCLUDED.delivery_id,
+             high_water = EXCLUDED.high_water,
+             created_at = now()",
+    )
+    .bind(agent_id)
+    .bind(delivery.id)
+    .bind(high_water)
+    .execute(&state.pool)
+    .await?;
+    Ok(())
+}
+
+async fn clear_pending(state: &AppState, agent_id: &str) -> Result<(), ApiError> {
+    sqlx::query("DELETE FROM unread_deliveries WHERE agent_id = $1")
+        .bind(agent_id)
+        .execute(&state.pool)
+        .await?;
+    Ok(())
+}
+
+fn decode_pending(id: Uuid, high_water: serde_json::Value) -> Result<PendingDelivery, ApiError> {
+    let high_water = serde_json::from_value(high_water).map_err(|error| {
+        ApiError::internal(format!("stored unread delivery is invalid: {error}"))
+    })?;
+    Ok(PendingDelivery { id, high_water })
 }
 
 async fn list_subscriptions(
@@ -526,43 +592,43 @@ async fn subscribe(
     load_thread(&state, thread_id).await?;
 
     let mut tx = state.pool.begin().await?;
-    let existing = sqlx::query_as::<_, Subscription>(
-        "SELECT agent_id, thread_id, last_read
-         FROM subscriptions
-         WHERE agent_id = $1 AND thread_id = $2",
+    let inserted = sqlx::query_as::<_, Subscription>(
+        "INSERT INTO subscriptions (agent_id, thread_id)
+         VALUES ($1, $2)
+         ON CONFLICT (agent_id, thread_id) DO NOTHING
+         RETURNING agent_id, thread_id, last_read",
     )
     .bind(&agent.id)
     .bind(thread_id)
     .fetch_optional(&mut *tx)
     .await?;
 
-    if let Some(subscription) = existing {
+    if let Some(subscription) = inserted {
+        insert_outbox(
+            &mut tx,
+            "subscription",
+            &format!("{}:{thread_id}", agent.id),
+            EventType::SubscriptionChanged,
+            json!({
+                "agent_id": agent.id,
+                "thread_id": thread_id,
+                "last_read": subscription.last_read,
+                "action": "subscribed",
+            }),
+        )
+        .await?;
         tx.commit().await?;
         return Ok(Json(subscription));
     }
 
     let subscription = sqlx::query_as::<_, Subscription>(
-        "INSERT INTO subscriptions (agent_id, thread_id)
-         VALUES ($1, $2)
-         RETURNING agent_id, thread_id, last_read",
+        "SELECT agent_id, thread_id, last_read
+         FROM subscriptions
+         WHERE agent_id = $1 AND thread_id = $2",
     )
     .bind(&agent.id)
     .bind(thread_id)
     .fetch_one(&mut *tx)
-    .await?;
-
-    insert_outbox(
-        &mut tx,
-        "subscription",
-        &format!("{}:{thread_id}", agent.id),
-        EventType::SubscriptionChanged,
-        json!({
-            "agent_id": agent.id,
-            "thread_id": thread_id,
-            "last_read": subscription.last_read,
-            "action": "subscribed",
-        }),
-    )
     .await?;
     tx.commit().await?;
 
@@ -753,6 +819,7 @@ async fn record_usage_route(
             claim_version: body.claim_version,
         },
         body.tokens,
+        &body.idempotency_key,
     )
     .await?;
     Ok(Json(task))

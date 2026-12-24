@@ -128,6 +128,7 @@ pub struct HeartbeatRequest {
 pub struct RecordUsageRequest {
     pub claim_version: i32,
     pub tokens: i32,
+    pub idempotency_key: String,
 }
 
 #[derive(Debug, Deserialize)]
