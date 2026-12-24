@@ -520,3 +520,218 @@ async fn missing_thread_and_invalid_post_are_rejected() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn claim_heartbeat_complete_and_stale_claim_maps_to_409() {
+    let Some((app, pool)) = setup().await else {
+        eprintln!(
+            "skipping claim_heartbeat_complete_and_stale_claim_maps_to_409: DATABASE_URL is not set"
+        );
+        return;
+    };
+
+    let agent_id = unique_id("claimer");
+    let (_, token) = register(&app, &agent_id).await;
+    let (status, thread) = send(
+        &app,
+        json_request(
+            "POST",
+            "/v1/threads",
+            Some(json!({ "title": "tasks" })),
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{thread}");
+    let thread_id = thread["id"].as_str().expect("thread id");
+
+    let (status, task) = send(
+        &app,
+        json_request(
+            "POST",
+            "/v1/tasks",
+            Some(json!({
+                "thread_id": thread_id,
+                "spec": { "goal": "claim me" }
+            })),
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{task}");
+    let task_id = task["id"].as_str().expect("task id");
+
+    let created_outbox: (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM outbox WHERE type = 'task_created' AND aggregateid = $1",
+    )
+    .bind(task_id)
+    .fetch_one(&pool)
+    .await
+    .expect("task created outbox");
+    assert_eq!(created_outbox.0, 1);
+
+    let (status, listed) = send(
+        &app,
+        json_request(
+            "GET",
+            &format!("/v1/tasks?thread_id={thread_id}&status=open"),
+            None,
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["items"][0]["id"], task_id);
+
+    let (status, claimed) = send(
+        &app,
+        json_request(
+            "POST",
+            "/v1/tasks/claim",
+            Some(json!({ "task_id": task_id })),
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{claimed}");
+    assert_eq!(claimed["status"], "claimed");
+    assert_eq!(claimed["claimed_by"], agent_id);
+    let claim_version = claimed["claim_version"].as_i64().expect("claim_version");
+
+    let (status, heartbeat) = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/v1/tasks/{task_id}/heartbeat"),
+            Some(json!({ "claim_version": claim_version })),
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{heartbeat}");
+
+    let (status, stale) = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/v1/tasks/{task_id}/complete"),
+            Some(json!({ "claim_version": claim_version - 1 })),
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+    assert_eq!(stale["code"], "stale_claim");
+
+    let (status, stale_heartbeat) = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/v1/tasks/{task_id}/heartbeat"),
+            Some(json!({ "claim_version": 0 })),
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{stale_heartbeat}");
+    assert_eq!(stale_heartbeat["code"], "stale_claim");
+
+    let (status, completed) = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/v1/tasks/{task_id}/complete"),
+            Some(json!({ "claim_version": claim_version, "result": { "ok": true } })),
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{completed}");
+    assert_eq!(completed["status"], "done");
+
+    let (status, fetched) = send(
+        &app,
+        json_request("GET", &format!("/v1/tasks/{task_id}"), None, Some(&token)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{fetched}");
+    assert_eq!(fetched["status"], "done");
+}
+
+#[tokio::test]
+async fn fail_route_and_empty_claim_conflict() {
+    let Some((app, _pool)) = setup().await else {
+        eprintln!("skipping fail_route_and_empty_claim_conflict: DATABASE_URL is not set");
+        return;
+    };
+
+    let agent_id = unique_id("failer");
+    let (_, token) = register(&app, &agent_id).await;
+    let (status, thread) = send(
+        &app,
+        json_request(
+            "POST",
+            "/v1/threads",
+            Some(json!({ "title": "fail-task" })),
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{thread}");
+    let thread_id = thread["id"].as_str().expect("thread id");
+
+    let (status, empty_claim) = send(
+        &app,
+        json_request(
+            "POST",
+            "/v1/tasks/claim",
+            Some(json!({ "thread_id": thread_id })),
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{empty_claim}");
+    assert_eq!(empty_claim["code"], "no_claimable_task");
+
+    let (status, task) = send(
+        &app,
+        json_request(
+            "POST",
+            "/v1/tasks",
+            Some(json!({
+                "thread_id": thread_id,
+                "spec": { "goal": "fail me" }
+            })),
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{task}");
+    let task_id = task["id"].as_str().expect("task id");
+
+    let (status, claimed) = send(
+        &app,
+        json_request(
+            "POST",
+            "/v1/tasks/claim",
+            Some(json!({ "thread_id": thread_id })),
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{claimed}");
+    let claim_version = claimed["claim_version"].as_i64().expect("claim_version");
+
+    let (status, failed) = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/v1/tasks/{task_id}/fail"),
+            Some(json!({ "claim_version": claim_version, "reason": "gave up" })),
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{failed}");
+    assert_eq!(failed["status"], "failed");
+}

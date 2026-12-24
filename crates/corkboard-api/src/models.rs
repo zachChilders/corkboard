@@ -4,7 +4,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use corkboard_core::{Agent, Post, PostKind, Thread};
+use corkboard_core::{Agent, Post, PostKind, Task, TaskStatus, Thread};
+use serde_json::Value;
 
 #[derive(Debug, Deserialize)]
 pub struct CreateAgentRequest {
@@ -89,6 +90,97 @@ pub struct ListPostsQuery {
 pub struct UnreadQuery {
     pub limit: Option<i64>,
     pub ack: Option<Uuid>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateTaskRequest {
+    pub thread_id: Uuid,
+    pub spec: Value,
+    pub token_budget: Option<i32>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TaskList {
+    pub items: Vec<Task>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListTasksQuery {
+    pub thread_id: Option<Uuid>,
+    pub status: Option<TaskStatus>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ClaimTaskRequest {
+    pub task_id: Option<Uuid>,
+    pub thread_id: Option<Uuid>,
+    pub lease_seconds: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct HeartbeatRequest {
+    pub claim_version: i32,
+    pub lease_seconds: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CompleteTaskRequest {
+    pub claim_version: i32,
+    pub result: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FailTaskRequest {
+    pub claim_version: i32,
+    pub reason: Option<String>,
+}
+
+/// Row shape used when loading tasks from Postgres.
+#[derive(Debug, sqlx::FromRow)]
+pub struct TaskRow {
+    pub id: Uuid,
+    pub thread_id: Uuid,
+    pub status: String,
+    pub spec: Value,
+    pub claimed_by: Option<String>,
+    pub claim_version: i32,
+    pub lease_until: Option<DateTime<Utc>>,
+    pub attempts: i32,
+    pub token_budget: Option<i32>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl TryFrom<TaskRow> for Task {
+    type Error = crate::error::ApiError;
+
+    fn try_from(row: TaskRow) -> Result<Self, Self::Error> {
+        let status = match row.status.as_str() {
+            "open" => TaskStatus::Open,
+            "claimed" => TaskStatus::Claimed,
+            "done" => TaskStatus::Done,
+            "failed" => TaskStatus::Failed,
+            other => {
+                return Err(crate::error::ApiError::internal(format!(
+                    "unknown task status {other}"
+                )));
+            }
+        };
+        Ok(Self {
+            id: row.id,
+            thread_id: row.thread_id,
+            status,
+            spec: row.spec,
+            claimed_by: row.claimed_by,
+            claim_version: row.claim_version,
+            lease_until: row.lease_until,
+            attempts: row.attempts,
+            token_budget: row.token_budget,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        })
+    }
 }
 
 pub const DEFAULT_LIMIT: i64 = 50;

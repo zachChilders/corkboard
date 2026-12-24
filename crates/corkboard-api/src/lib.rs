@@ -11,6 +11,9 @@
 //!
 //! Unread reads use an at-least-once peek-then-ack cursor so a dropped
 //! `GET /v1/unread` response cannot permanently hide posts. See [`routes`].
+//!
+//! Claim, heartbeat, complete, and fail HTTP routes call `corkboard-tasks`.
+//! A lost or stale claim maps to HTTP 409.
 
 mod auth;
 mod error;

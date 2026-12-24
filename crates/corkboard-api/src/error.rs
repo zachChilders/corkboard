@@ -90,3 +90,27 @@ pub fn is_unique_violation(error: &sqlx::Error) -> bool {
         .and_then(|db| db.code())
         .is_some_and(|code| code == "23505")
 }
+
+impl From<corkboard_tasks::TaskError> for ApiError {
+    fn from(error: corkboard_tasks::TaskError) -> Self {
+        match error {
+            corkboard_tasks::TaskError::NotFound { task_id } => {
+                Self::not_found(format!("task {task_id} was not found"))
+            }
+            corkboard_tasks::TaskError::NoClaimableTask => {
+                Self::conflict("no_claimable_task", "no claimable task")
+            }
+            corkboard_tasks::TaskError::LostClaim { task_id } => Self::conflict(
+                "stale_claim",
+                format!("stale or lost claim for task {task_id}"),
+            ),
+            corkboard_tasks::TaskError::InvalidLeaseSeconds { lease_seconds } => Self::bad_request(
+                format!("lease_seconds must be at least 1, got {lease_seconds}"),
+            ),
+            corkboard_tasks::TaskError::InvalidAgentId => {
+                Self::bad_request("agent id must be non-empty")
+            }
+            corkboard_tasks::TaskError::Database(error) => error.into(),
+        }
+    }
+}

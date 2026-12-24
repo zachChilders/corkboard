@@ -1,8 +1,7 @@
 //! HTTP routes owned by the board API slice.
 //!
-//! Claim, heartbeat, complete, and fail stay in `corkboard-tasks`. That crate
-//! does not yet export callable claim functions, so those routes are not
-//! registered here.
+//! Claim, heartbeat, complete, and fail call `corkboard-tasks`. This crate
+//! maps HTTP onto those functions and does not issue claim SQL.
 
 use std::collections::HashMap;
 
@@ -12,16 +11,19 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use corkboard_core::{Agent, EventType, Post, Thread};
+use corkboard_core::{Agent, EventType, Post, Task, Thread};
+use corkboard_tasks::{ClaimGuard, ClaimTarget};
 use serde_json::json;
 use uuid::Uuid;
 
 use crate::auth::{authenticate, generate_credential, hash_credential};
 use crate::error::{ApiError, is_unique_violation};
 use crate::models::{
-    CreateAgentRequest, CreateAgentResponse, CreatePostRequest, CreateThreadRequest,
-    ListPostsQuery, ListQuery, PostList, PostRow, Subscription, SubscriptionList, ThreadList,
-    ThreadRow, UnreadQuery, UnreadResponse, UnreadThread, parse_limit, require_nonempty,
+    ClaimTaskRequest, CompleteTaskRequest, CreateAgentRequest, CreateAgentResponse,
+    CreatePostRequest, CreateTaskRequest, CreateThreadRequest, FailTaskRequest, HeartbeatRequest,
+    ListPostsQuery, ListQuery, ListTasksQuery, PostList, PostRow, Subscription, SubscriptionList,
+    TaskList, TaskRow, ThreadList, ThreadRow, UnreadQuery, UnreadResponse, UnreadThread,
+    parse_limit, require_nonempty,
 };
 use crate::outbox::insert_outbox;
 use crate::state::{AppState, PendingDelivery};
@@ -43,6 +45,12 @@ pub fn router(state: AppState) -> Router {
             "/v1/threads/{thread_id}/subscription",
             axum::routing::put(subscribe).delete(unsubscribe),
         )
+        .route("/v1/tasks", get(list_tasks).post(create_task))
+        .route("/v1/tasks/claim", post(claim_task_route))
+        .route("/v1/tasks/{task_id}", get(get_task))
+        .route("/v1/tasks/{task_id}/heartbeat", post(heartbeat_task))
+        .route("/v1/tasks/{task_id}/complete", post(complete_task_route))
+        .route("/v1/tasks/{task_id}/fail", post(fail_task_route))
         .with_state(state)
 }
 
@@ -588,4 +596,168 @@ async fn load_thread(state: &AppState, thread_id: Uuid) -> Result<Thread, ApiErr
     .await?
     .map(Into::into)
     .ok_or_else(|| ApiError::not_found("thread not found"))
+}
+
+const TASK_COLUMNS: &str = "id, thread_id, status, spec, claimed_by, claim_version, \
+     lease_until, attempts, token_budget, created_at, updated_at";
+
+async fn list_tasks(
+    State(state): State<AppState>,
+    AuthAgent(_agent): AuthAgent,
+    Query(query): Query<ListTasksQuery>,
+) -> Result<Json<TaskList>, ApiError> {
+    let limit = parse_limit(query.limit)?;
+    let status = query.status.map(|status| status.as_str().to_owned());
+    let rows = sqlx::query_as::<_, TaskRow>(&format!(
+        "SELECT {TASK_COLUMNS}
+         FROM tasks
+         WHERE ($1::uuid IS NULL OR thread_id = $1)
+           AND ($2::text IS NULL OR status = $2)
+         ORDER BY created_at, id
+         LIMIT $3"
+    ))
+    .bind(query.thread_id)
+    .bind(status)
+    .bind(limit)
+    .fetch_all(&state.pool)
+    .await?;
+
+    let items = rows
+        .into_iter()
+        .map(Task::try_from)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Json(TaskList { items }))
+}
+
+async fn create_task(
+    State(state): State<AppState>,
+    AuthAgent(_agent): AuthAgent,
+    body: Result<Json<CreateTaskRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<impl IntoResponse, ApiError> {
+    let Json(body) = body.map_err(|error| ApiError::bad_request(error.body_text()))?;
+    if let Some(budget) = body.token_budget
+        && budget < 1
+    {
+        return Err(ApiError::bad_request("token_budget must be at least 1"));
+    }
+
+    load_thread(&state, body.thread_id).await?;
+
+    let task_id = Uuid::new_v4();
+    let mut tx = state.pool.begin().await?;
+    let row = sqlx::query_as::<_, TaskRow>(&format!(
+        "INSERT INTO tasks (id, thread_id, spec, token_budget)
+         VALUES ($1, $2, $3, $4)
+         RETURNING {TASK_COLUMNS}"
+    ))
+    .bind(task_id)
+    .bind(body.thread_id)
+    .bind(&body.spec)
+    .bind(body.token_budget)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let task = Task::try_from(row)?;
+    insert_outbox(
+        &mut tx,
+        "task",
+        &task.id.to_string(),
+        EventType::TaskCreated,
+        json!(task),
+    )
+    .await?;
+    tx.commit().await?;
+
+    Ok((StatusCode::CREATED, Json(task)))
+}
+
+async fn get_task(
+    State(state): State<AppState>,
+    AuthAgent(_agent): AuthAgent,
+    Path(task_id): Path<Uuid>,
+) -> Result<Json<Task>, ApiError> {
+    let row =
+        sqlx::query_as::<_, TaskRow>(&format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = $1"))
+            .bind(task_id)
+            .fetch_optional(&state.pool)
+            .await?
+            .ok_or_else(|| ApiError::not_found("task not found"))?;
+    Ok(Json(Task::try_from(row)?))
+}
+
+async fn claim_task_route(
+    State(state): State<AppState>,
+    AuthAgent(agent): AuthAgent,
+    body: Result<Json<ClaimTaskRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Task>, ApiError> {
+    let Json(body) = body.map_err(|error| ApiError::bad_request(error.body_text()))?;
+    let target = match body.task_id {
+        Some(task_id) => ClaimTarget::Task(task_id),
+        None => ClaimTarget::Next {
+            thread_id: body.thread_id,
+        },
+    };
+    let task =
+        corkboard_tasks::claim_task(&state.pool, &agent.id, target, body.lease_seconds).await?;
+    Ok(Json(task))
+}
+
+async fn heartbeat_task(
+    State(state): State<AppState>,
+    AuthAgent(agent): AuthAgent,
+    Path(task_id): Path<Uuid>,
+    body: Result<Json<HeartbeatRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Task>, ApiError> {
+    let Json(body) = body.map_err(|error| ApiError::bad_request(error.body_text()))?;
+    let task = corkboard_tasks::heartbeat(
+        &state.pool,
+        &agent.id,
+        ClaimGuard {
+            task_id,
+            claim_version: body.claim_version,
+        },
+        body.lease_seconds,
+    )
+    .await?;
+    Ok(Json(task))
+}
+
+async fn complete_task_route(
+    State(state): State<AppState>,
+    AuthAgent(agent): AuthAgent,
+    Path(task_id): Path<Uuid>,
+    body: Result<Json<CompleteTaskRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Task>, ApiError> {
+    let Json(body) = body.map_err(|error| ApiError::bad_request(error.body_text()))?;
+    let task = corkboard_tasks::complete_task(
+        &state.pool,
+        &agent.id,
+        ClaimGuard {
+            task_id,
+            claim_version: body.claim_version,
+        },
+        body.result,
+    )
+    .await?;
+    Ok(Json(task))
+}
+
+async fn fail_task_route(
+    State(state): State<AppState>,
+    AuthAgent(agent): AuthAgent,
+    Path(task_id): Path<Uuid>,
+    body: Result<Json<FailTaskRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Task>, ApiError> {
+    let Json(body) = body.map_err(|error| ApiError::bad_request(error.body_text()))?;
+    let task = corkboard_tasks::fail_task(
+        &state.pool,
+        &agent.id,
+        ClaimGuard {
+            task_id,
+            claim_version: body.claim_version,
+        },
+        body.reason,
+    )
+    .await?;
+    Ok(Json(task))
 }
