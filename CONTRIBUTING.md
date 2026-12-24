@@ -10,6 +10,8 @@ Corkboard is built by agents working in parallel. Keep changes small, isolated, 
 4. Open a pull request against `main`.
 5. Merge only after every required CI check has passed.
 
+Stay inside the crate your slice owns. See [docs/layout.md](docs/layout.md).
+
 ## Local checks
 
 ```bash
@@ -19,13 +21,21 @@ cargo test --workspace --locked
 docker compose build
 ```
 
+Database constraint tests need Postgres:
+
+```bash
+docker compose up -d postgres kafka
+export DATABASE_URL=postgres://corkboard:corkboard@127.0.0.1:5432/corkboard?sslmode=disable
+cargo test --workspace --locked
+```
+
 Or bring the stack up with one command:
 
 ```bash
 docker compose up --build
 ```
 
-That builds the Rust image and runs the workspace tests.
+That starts Postgres and Kafka, builds the Rust image, and runs the workspace tests.
 
 ## CI
 
@@ -40,4 +50,4 @@ A pull request is not ready to merge until those checks pass. Branch protection 
 
 ## Layout
 
-This repository is a Cargo workspace. The first crate is `crates/corkboard`. Add new crates under `crates/` and list them in the root `Cargo.toml` `members` array.
+This repository is a Cargo workspace. Add new crates under `crates/` and list them in the root `Cargo.toml` `members` array. Schema changes go in `crates/corkboard-db/migrations`. The board HTTP contract lives in `openapi/openapi.yaml`.
