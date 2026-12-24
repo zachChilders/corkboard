@@ -38,6 +38,14 @@ pub trait EventConsumer: Send {
         &mut self,
         record: &ConsumedRecord,
     ) -> impl Future<Output = Result<(), DispatchError>> + Send;
+
+    /// Kafka consumer lag in messages, when the consumer can measure it.
+    ///
+    /// Test doubles return `Ok(None)`. The Kafka consumer returns the sum of
+    /// `high watermark - position` across assigned partitions.
+    fn lag_messages(&mut self) -> impl Future<Output = Result<Option<i64>, DispatchError>> + Send {
+        async { Ok(None) }
+    }
 }
 
 /// Kafka consumer group for `corkboard.events`.
@@ -105,4 +113,37 @@ impl EventConsumer for KafkaEventConsumer {
             .map_err(|error| DispatchError::Kafka(format!("commit Kafka offset: {error}")))?;
         Ok(())
     }
+
+    async fn lag_messages(&mut self) -> Result<Option<i64>, DispatchError> {
+        kafka_lag_messages(&self.consumer)
+    }
+}
+
+fn kafka_lag_messages(consumer: &StreamConsumer) -> Result<Option<i64>, DispatchError> {
+    let assignment = consumer
+        .assignment()
+        .map_err(|error| DispatchError::Kafka(format!("read Kafka assignment: {error}")))?;
+    if assignment.count() == 0 {
+        return Ok(None);
+    }
+    let positions = consumer
+        .position()
+        .map_err(|error| DispatchError::Kafka(format!("read Kafka position: {error}")))?;
+    let mut lag = 0_i64;
+    for element in assignment.elements() {
+        let (_low, high) = consumer
+            .fetch_watermarks(element.topic(), element.partition(), Duration::from_secs(1))
+            .map_err(|error| DispatchError::Kafka(format!("read Kafka watermarks: {error}")))?;
+        let position = positions
+            .find_partition(element.topic(), element.partition())
+            .and_then(|partition| match partition.offset() {
+                Offset::Offset(offset) => Some(offset),
+                _ => None,
+            })
+            .unwrap_or(0);
+        if high > position {
+            lag = lag.saturating_add(high - position);
+        }
+    }
+    Ok(Some(lag))
 }

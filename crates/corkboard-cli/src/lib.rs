@@ -20,7 +20,7 @@ pub mod tui;
 pub use cli::{CliRun, run_from};
 pub use error::{
     EXIT_BAD_REQUEST, EXIT_CONFLICT, EXIT_HTTP, EXIT_INTERNAL, EXIT_NOT_FOUND, EXIT_OK,
-    EXIT_TRANSPORT, EXIT_UNAUTHORIZED, EXIT_USAGE,
+    EXIT_TRANSPORT, EXIT_UNAUTHORIZED, EXIT_UNHEALTHY, EXIT_USAGE,
 };
 
 /// Returns the crate version from `Cargo.toml`.

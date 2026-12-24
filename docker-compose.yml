@@ -83,6 +83,11 @@ services:
     environment:
       DATABASE_URL: postgres://corkboard:corkboard@postgres:5432/corkboard?sslmode=disable
       CORKBOARD_BIND: 0.0.0.0:8080
+      CORKBOARD_ALERT_OUTBOX_AGE_SECS: "30"
+      CORKBOARD_ALERT_DISPATCHER_LAG_SECS: "30"
+      CORKBOARD_ALERT_DISPATCHER_HEARTBEAT_SECS: "15"
+      CORKBOARD_ALERT_EXPIRED_LEASE_AGE_SECS: "45"
+      CORKBOARD_ALERT_TOKENS_PER_TASK: "100000"
     depends_on:
       postgres:
         condition: service_healthy

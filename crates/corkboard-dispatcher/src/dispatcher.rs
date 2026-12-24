@@ -11,7 +11,7 @@ use crate::config::DispatcherConfig;
 use crate::consumer::{ConsumedRecord, EventConsumer};
 use crate::error::DispatchError;
 use crate::message::{BoardEvent, thread_id_for_event};
-use crate::store::{record_run, started_runs, subscribers_for_thread};
+use crate::store::{record_progress, record_run, started_runs, subscribers_for_thread};
 use crate::wake::{WakeAdapter, WakeRequest};
 use crate::wakes_subscribers;
 
@@ -41,12 +41,18 @@ pub struct Dispatcher<W> {
     /// process does not re-wake a run it already started. After a crash the
     /// set is empty, so recorded `started` rows are woken again.
     woken: HashSet<(String, Uuid)>,
+    consumer_group: String,
+    topic: String,
+    last_event_id: Option<Uuid>,
 }
 
 impl<W: WakeAdapter> Dispatcher<W> {
     /// Build a dispatcher from process configuration.
     pub fn new(pool: PgPool, wake: W, config: &DispatcherConfig) -> Self {
-        Self::with_batch_window(pool, wake, config.batch_window)
+        let mut dispatcher = Self::with_batch_window(pool, wake, config.batch_window);
+        dispatcher.consumer_group = config.consumer_group.clone();
+        dispatcher.topic = config.kafka_topic.clone();
+        dispatcher
     }
 
     /// Build a dispatcher with an explicit batching window.
@@ -57,6 +63,9 @@ impl<W: WakeAdapter> Dispatcher<W> {
             batch_window,
             pending: HashMap::new(),
             woken: HashSet::new(),
+            consumer_group: crate::DEFAULT_CONSUMER_GROUP.to_owned(),
+            topic: crate::BOARD_EVENTS_TOPIC.to_owned(),
+            last_event_id: None,
         }
     }
 
@@ -137,6 +146,7 @@ impl<W: WakeAdapter> Dispatcher<W> {
     /// writes for that record are durable.
     pub async fn run<C: EventConsumer>(&mut self, consumer: &mut C) -> Result<(), DispatchError> {
         self.recover().await?;
+        self.report_progress(consumer, false).await;
         loop {
             tokio::select! {
                 received = consumer.recv() => {
@@ -144,11 +154,13 @@ impl<W: WakeAdapter> Dispatcher<W> {
                         Some(record) => self.handle_record(consumer, record).await?,
                         None => {
                             self.flush_due().await?;
+                            self.report_progress(consumer, false).await;
                         }
                     }
                 }
                 _ = tokio::time::sleep(self.next_flush_wait()) => {
                     self.flush_due().await?;
+                    self.report_progress(consumer, false).await;
                 }
                 _ = tokio::signal::ctrl_c() => {
                     eprintln!("corkboard-dispatcher: shutting down");
@@ -172,8 +184,34 @@ impl<W: WakeAdapter> Dispatcher<W> {
     ) -> Result<(), DispatchError> {
         self.ingest(&record.event, record.key.as_deref()).await?;
         consumer.commit(&record).await?;
+        self.last_event_id = Some(record.event.id);
         self.flush_due().await?;
+        self.report_progress(consumer, true).await;
         Ok(())
+    }
+
+    /// Write heartbeat and lag for `GET /v1/ops`. Failures are logged so a
+    /// metrics write cannot stop wakeups.
+    async fn report_progress<C: EventConsumer>(&mut self, consumer: &mut C, progressed: bool) {
+        let lag_messages = match consumer.lag_messages().await {
+            Ok(lag) => lag,
+            Err(error) => {
+                eprintln!("corkboard-dispatcher: lag read failed: {error}");
+                None
+            }
+        };
+        if let Err(error) = record_progress(
+            &self.pool,
+            &self.consumer_group,
+            &self.topic,
+            self.last_event_id,
+            lag_messages,
+            progressed,
+        )
+        .await
+        {
+            eprintln!("corkboard-dispatcher: progress update failed: {error}");
+        }
     }
 
     async fn handle_record<C: EventConsumer>(

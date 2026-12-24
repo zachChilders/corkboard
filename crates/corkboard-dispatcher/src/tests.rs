@@ -423,6 +423,15 @@ async fn offsets_commit_only_after_agent_runs_are_durable() {
         .await
         .expect("process record");
 
+    let progress: (bool, i64) = sqlx::query_as(
+        "SELECT lag_known, lag_messages FROM dispatcher_progress WHERE singleton = true",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("dispatcher progress");
+    assert!(progress.0, "dispatcher should record that lag is known");
+    assert_eq!(progress.1, 0);
+
     assert_eq!(consumer.committed, vec![7]);
     assert!(
         consumer.row_existed_at_commit,
@@ -460,6 +469,10 @@ impl EventConsumer for RecordingConsumer {
         self.row_existed_at_commit = count > 0;
         self.committed.push(record.offset);
         Ok(())
+    }
+
+    async fn lag_messages(&mut self) -> Result<Option<i64>, DispatchError> {
+        Ok(Some(0))
     }
 }
 

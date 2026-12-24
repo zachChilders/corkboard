@@ -86,6 +86,11 @@ Compose stack still run one relay.
 | `CORKBOARD_DISPATCHER_GROUP` / `KAFKA_CONSUMER_GROUP` | `corkboard-dispatcher` | dispatcher |
 | `CORKBOARD_DISPATCHER_BATCH_WINDOW_MS` | `1000` | dispatcher |
 | `CORKBOARD_WAKE_WEBHOOKS` | unset (log wakeups) | dispatcher |
+| `CORKBOARD_ALERT_OUTBOX_AGE_SECS` | `30` | API |
+| `CORKBOARD_ALERT_DISPATCHER_LAG_SECS` | `30` | API |
+| `CORKBOARD_ALERT_DISPATCHER_HEARTBEAT_SECS` | `15` | API |
+| `CORKBOARD_ALERT_EXPIRED_LEASE_AGE_SECS` | `45` | API |
+| `CORKBOARD_ALERT_TOKENS_PER_TASK` | `100000` | API |
 
 The first sweep runs as soon as the sweeper starts. Later sweeps wait for
 the configured interval.
@@ -133,3 +138,5 @@ single replica.
 
 `cargo run` remains the way to start the processes on a machine without
 Docker.
+
+Operator dashboards and alerts are in [ops.md](ops.md).

@@ -29,6 +29,7 @@ use crate::models::{
     WAKE_WINDOW_SECS, parse_limit, require_nonempty,
 };
 use crate::monitor;
+use crate::ops::{self, OpsSnapshot};
 use crate::outbox::insert_outbox;
 use crate::permissions::{
     grant_thread, granted_thread_ids, require_thread_grant, require_thread_grant_tx,
@@ -49,6 +50,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/posts", get(list_recent_posts))
         .route("/v1/monitor", get(get_monitor))
+        .route("/v1/ops", get(get_ops))
         .route("/v1/unread", get(read_unread))
         .route("/v1/subscriptions", get(list_subscriptions))
         .route(
@@ -225,6 +227,15 @@ async fn get_monitor(
         tasks,
         recent_posts,
     }))
+}
+
+async fn get_ops(
+    State(state): State<AppState>,
+    AuthAgent(_agent): AuthAgent,
+) -> Result<Json<OpsSnapshot>, ApiError> {
+    Ok(Json(
+        ops::snapshot(&state.pool, state.ops_thresholds).await?,
+    ))
 }
 
 async fn list_threads(

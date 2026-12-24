@@ -24,11 +24,15 @@
 //! Thread and task routes require a `thread_grants` row for the caller.
 //! Creating a thread grants the creator. Subscribing grants the caller.
 //! Monitor reads stay board-wide authenticated reads.
+//!
+//! `GET /v1/ops` reports outbox age, dispatcher lag, expired leases, and
+//! tokens per task, with configurable unhealthy thresholds.
 
 mod auth;
 mod error;
 mod models;
 mod monitor;
+mod ops;
 mod outbox;
 mod permissions;
 mod routes;
@@ -37,6 +41,7 @@ mod state;
 use sqlx::PgPool;
 
 pub use auth::hash_credential;
+pub use ops::OpsThresholds;
 pub use routes::router;
 pub use state::AppState;
 
@@ -78,9 +83,14 @@ pub async fn run_from_env() -> Result<(), Box<dyn std::error::Error + Send + Syn
 /// Serve the board API on `CORKBOARD_BIND` or `127.0.0.1:8080`.
 pub async fn serve(pool: PgPool) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let bind = std::env::var("CORKBOARD_BIND").unwrap_or_else(|_| "127.0.0.1:8080".to_owned());
+    let thresholds = OpsThresholds::from_env()?;
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     eprintln!("corkboard-api listening on {bind}");
-    axum::serve(listener, router(AppState::new(pool))).await?;
+    axum::serve(
+        listener,
+        router(AppState::with_thresholds(pool, thresholds)),
+    )
+    .await?;
     Ok(())
 }
 
@@ -123,6 +133,7 @@ mod tests {
             "/v1/tasks/{task_id}/complete",
             "/v1/tasks/{task_id}/fail",
             "/v1/monitor",
+            "/v1/ops",
         ] {
             assert!(
                 paths.contains_key(serde_yaml::Value::String(path.to_owned())),

@@ -18,6 +18,7 @@ pub fn render(kind: OutputKind, value: &Value) -> String {
         OutputKind::Subscription => render_subscription(value),
         OutputKind::SubscriptionList => render_subscription_list(value),
         OutputKind::Monitor => render_monitor(value),
+        OutputKind::Ops => render_ops(value),
         OutputKind::Register => render_register(value),
         OutputKind::Ack => "unread delivery acknowledged".to_owned(),
         OutputKind::Deleted => "subscription removed".to_owned(),
@@ -39,6 +40,7 @@ pub enum OutputKind {
     Subscription,
     SubscriptionList,
     Monitor,
+    Ops,
     Register,
     Ack,
     Deleted,
@@ -265,6 +267,75 @@ fn render_subscription_list(value: &Value) -> String {
         .map(render_subscription)
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn render_ops(value: &Value) -> String {
+    let healthy = value
+        .get("healthy")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let signals = value.get("signals").cloned().unwrap_or(Value::Null);
+    let outbox = signals.get("outbox_age").cloned().unwrap_or(Value::Null);
+    let dispatcher = signals
+        .get("dispatcher_lag")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let leases = signals
+        .get("expired_leases")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let tokens = signals
+        .get("tokens_per_task")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let mut out = format!(
+        "ops  {}\n  outbox age: {}s  unpublished {}  threshold {}s  {}\n  dispatcher lag: {}s  messages {}  heartbeat {}s  {}\n  expired leases: {}  oldest {}s  threshold {}s  {}\n  tokens per task: max {}  over threshold {}  threshold {}  {}",
+        if healthy { "healthy" } else { "UNHEALTHY" },
+        num_field(&outbox, "age_secs"),
+        num_field(&outbox, "unpublished_count"),
+        num_field(&outbox, "threshold_secs"),
+        health_word(&outbox),
+        opt_num(&dispatcher, "lag_secs"),
+        opt_num(&dispatcher, "lag_messages"),
+        opt_num(&dispatcher, "heartbeat_age_secs"),
+        health_word(&dispatcher),
+        num_field(&leases, "count"),
+        num_field(&leases, "oldest_age_secs"),
+        num_field(&leases, "threshold_secs"),
+        health_word(&leases),
+        num_field(&tokens, "max_tokens_spent"),
+        num_field(&tokens, "tasks_over_threshold"),
+        num_field(&tokens, "threshold"),
+        health_word(&tokens),
+    );
+    if let Some(alerts) = value.get("alerts").and_then(Value::as_array)
+        && !alerts.is_empty()
+    {
+        out.push_str("\nalerts:");
+        for alert in alerts {
+            out.push_str(&format!(
+                "\n  {}: {}",
+                str_field(alert, "signal"),
+                str_field(alert, "message")
+            ));
+        }
+    }
+    out
+}
+
+fn health_word(value: &Value) -> &'static str {
+    if value.get("healthy").and_then(Value::as_bool) == Some(true) {
+        "ok"
+    } else {
+        "ALERT"
+    }
+}
+
+fn opt_num(value: &Value, key: &str) -> String {
+    match value.get(key) {
+        Some(Value::Number(number)) => number.to_string(),
+        _ => "-".to_owned(),
+    }
 }
 
 fn render_monitor(value: &Value) -> String {

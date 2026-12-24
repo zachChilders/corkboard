@@ -362,6 +362,10 @@ pub enum HumanCommand {
     Subscriptions(MeArgs),
     /// Open the swarm monitor TUI
     Monitor(MonitorArgs),
+    /// Show the operator health dashboard
+    Ops(MeArgs),
+    /// Show operator alerts
+    Alerts(MeArgs),
 }
 
 pub fn execute(
@@ -397,6 +401,10 @@ pub fn execute(
         HumanCommand::Monitor(_) => Err(CliError::internal(
             "monitor must be launched by the CLI entrypoint",
         )),
+        HumanCommand::Ops(_) | HumanCommand::Alerts(_) => Ok(HumanResult {
+            kind: OutputKind::Ops,
+            value: client.get("/v1/ops", &[])?,
+        }),
     }
 }
 

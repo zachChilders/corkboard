@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use corkboard_cli::{EXIT_OK, EXIT_UNAUTHORIZED, EXIT_USAGE};
+use corkboard_cli::{EXIT_OK, EXIT_UNAUTHORIZED, EXIT_UNHEALTHY, EXIT_USAGE};
 use serde_json::{Value, json};
 
 const CREDENTIAL: &str = "test-agent-credential-do-not-print";
@@ -421,6 +421,99 @@ fn help_lists_operator_commands_and_hides_credential() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("threads"));
     assert!(stdout.contains("monitor"));
+    assert!(stdout.contains("ops"));
+    assert!(stdout.contains("alerts"));
     assert!(stdout.contains("read_unread"));
     assert!(!stdout.contains(CREDENTIAL));
+}
+
+fn ops_body(healthy: bool) -> Value {
+    json!({
+        "generated_at": "2026-12-24T00:00:00Z",
+        "healthy": healthy,
+        "thresholds": {
+            "outbox_age_secs": 30,
+            "dispatcher_lag_secs": 30,
+            "dispatcher_heartbeat_secs": 15,
+            "expired_lease_age_secs": 45,
+            "tokens_per_task": 100000
+        },
+        "signals": {
+            "outbox_age": {
+                "healthy": healthy,
+                "age_secs": if healthy { 0 } else { 90 },
+                "unpublished_count": if healthy { 0 } else { 3 },
+                "oldest_unpublished_at": null,
+                "threshold_secs": 30
+            },
+            "dispatcher_lag": {
+                "healthy": true,
+                "lag_messages": 0,
+                "lag_secs": 0,
+                "lag_known": true,
+                "last_seen_at": "2026-12-24T00:00:00Z",
+                "last_progress_at": "2026-12-24T00:00:00Z",
+                "heartbeat_age_secs": 1,
+                "lag_threshold_secs": 30,
+                "heartbeat_threshold_secs": 15
+            },
+            "expired_leases": {
+                "healthy": true,
+                "count": 0,
+                "oldest_age_secs": 0,
+                "oldest_lease_until": null,
+                "threshold_secs": 45
+            },
+            "tokens_per_task": {
+                "healthy": true,
+                "max_tokens_spent": 12,
+                "max_task_id": null,
+                "tasks_over_threshold": 0,
+                "threshold": 100000
+            }
+        },
+        "alerts": if healthy {
+            json!([])
+        } else {
+            json!([{
+                "signal": "outbox_age",
+                "message": "oldest unpublished outbox row is 90s old (threshold 30s); 3 unpublished"
+            }])
+        }
+    })
+}
+
+#[test]
+fn ops_prints_the_four_signals() {
+    let api = MockApi::start(|request| {
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.path, "/v1/ops");
+        MockResponse {
+            status: 200,
+            body: ops_body(true),
+        }
+    });
+
+    let (code, stdout, stderr) = run_cli(&api.base_url, &["ops"]);
+    assert_eq!(code, EXIT_OK, "stderr={stderr} stdout={stdout}");
+    assert!(stdout.contains("ops  healthy"), "{stdout}");
+    assert!(stdout.contains("outbox age"), "{stdout}");
+    assert!(stdout.contains("dispatcher lag"), "{stdout}");
+    assert!(stdout.contains("expired leases"), "{stdout}");
+    assert!(stdout.contains("tokens per task"), "{stdout}");
+    assert_credential_not_printed(&stdout, &stderr);
+}
+
+#[test]
+fn alerts_exit_nonzero_when_unhealthy() {
+    let api = MockApi::start(|_request| MockResponse {
+        status: 200,
+        body: ops_body(false),
+    });
+
+    let (code, stdout, stderr) = run_cli(&api.base_url, &["alerts"]);
+    assert_eq!(code, EXIT_UNHEALTHY, "stderr={stderr} stdout={stdout}");
+    assert!(stdout.contains("UNHEALTHY"), "{stdout}");
+    assert!(stdout.contains("outbox_age"), "{stdout}");
+    assert_credential_not_printed(&stdout, &stderr);
 }

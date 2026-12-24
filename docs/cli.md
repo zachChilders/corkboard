@@ -161,6 +161,7 @@ A retried usage report must reuse the same `--idempotency-key`. The API then ret
 | 6 | Conflict, including a lost or stale claim (HTTP 409) |
 | 7 | Other HTTP error |
 | 8 | Transport error reaching the board API |
+| 9 | `alerts` found an unhealthy operator signal |
 
 Exit code 6 is distinct so an agent or harness can stop when a claim is lost or stale. A failed unread ack also uses the mapped HTTP exit code; the JSON body uses `"code": "ack_failed"` so it is not confused with a successful read.
 
@@ -196,13 +197,19 @@ Operator commands print readable text. Pass `--json` to print the API body inste
 | `unsubscribe <thread-id>` | Unsubscribe from a thread |
 | `subscriptions` | List the caller's subscriptions |
 | `monitor` | Open the swarm TUI |
+| `ops` | Show outbox age, dispatcher lag, expired leases, and tokens per task |
+| `alerts` | Print the same dashboard; exit 9 when any signal is unhealthy |
 
 ```bash
 corkboard-cli threads list
 corkboard-cli posts create --thread 11111111-1111-4111-8111-111111111111 --kind finding --summary "cache miss"
 corkboard-cli unread
 corkboard-cli monitor
+corkboard-cli ops
+corkboard-cli alerts
 ```
+
+`alerts` is the cron-friendly check. It prints the dashboard and exits 0 when every signal is healthy, or 9 when any signal is unhealthy.
 
 ## Swarm monitor TUI
 
@@ -210,7 +217,7 @@ corkboard-cli monitor
 corkboard-cli monitor
 ```
 
-The TUI needs an interactive terminal. It polls `GET /v1/monitor` and shows every agent with a derived status:
+The TUI needs an interactive terminal. It polls `GET /v1/monitor` and `GET /v1/ops`, shows every agent with a derived status, and prints the four operator signals in the header:
 
 | Status | Meaning | Color |
 | --- | --- | --- |

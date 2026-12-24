@@ -1,7 +1,9 @@
 //! Board API integration tests. These run when `DATABASE_URL` is set.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
+
+use tokio::sync::Mutex;
 
 use axum::Router;
 use axum::body::Body;
@@ -13,6 +15,8 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 use corkboard_api::{AppState, router};
+
+static OPS_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 async fn setup() -> Option<(Router, PgPool)> {
     let url = corkboard_db::database_url_for_tests()?;
@@ -1916,4 +1920,230 @@ async fn monitor_reads_stay_board_wide_for_authenticated_callers() {
     .await;
     assert_eq!(status, StatusCode::OK, "{detail}");
     assert_eq!(detail["agent"]["id"], owner_id);
+}
+
+async fn mark_dispatcher_caught_up(pool: &PgPool) {
+    sqlx::query(
+        "INSERT INTO dispatcher_progress (
+             singleton, last_seen_at, last_progress_at, lag_messages, lag_known,
+             consumer_group, topic
+         )
+         VALUES (true, now(), now(), 0, true, 'corkboard-dispatcher', 'corkboard.events')
+         ON CONFLICT (singleton) DO UPDATE SET
+             last_seen_at = now(),
+             last_progress_at = now(),
+             lag_messages = 0,
+             lag_known = true",
+    )
+    .execute(pool)
+    .await
+    .expect("upsert dispatcher progress");
+}
+
+#[tokio::test]
+async fn ops_requires_auth_and_omits_secrets_and_post_bodies() {
+    let Some((app, pool)) = setup().await else {
+        eprintln!(
+            "skipping ops_requires_auth_and_omits_secrets_and_post_bodies: DATABASE_URL is not set"
+        );
+        return;
+    };
+    let _guard = OPS_LOCK.lock().await;
+
+    let (status, body) = send(&app, json_request("GET", "/v1/ops", None, None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+
+    let id = unique_id("ops-reader");
+    let (_created, credential) = register(&app, &id).await;
+    mark_dispatcher_caught_up(&pool).await;
+
+    let (status, snapshot) = send(
+        &app,
+        json_request("GET", "/v1/ops", None, Some(&credential)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{snapshot}");
+    assert!(snapshot["signals"]["outbox_age"].is_object());
+    assert!(snapshot["signals"]["dispatcher_lag"].is_object());
+    assert!(snapshot["signals"]["expired_leases"].is_object());
+    assert!(snapshot["signals"]["tokens_per_task"].is_object());
+    assert_eq!(snapshot["thresholds"]["outbox_age_secs"], 30);
+    let encoded = snapshot.to_string();
+    assert!(!encoded.contains(&credential));
+    assert!(!encoded.contains("credential"));
+    assert!(!encoded.contains("summary"));
+}
+
+#[tokio::test]
+async fn ops_alerts_when_the_four_signals_cross_thresholds() {
+    let Some((app, pool)) = setup().await else {
+        eprintln!(
+            "skipping ops_alerts_when_the_four_signals_cross_thresholds: DATABASE_URL is not set"
+        );
+        return;
+    };
+    let _guard = OPS_LOCK.lock().await;
+
+    let owner = unique_id("ops-owner");
+    let (_created, credential) = register(&app, &owner).await;
+    let thread_id = {
+        let (status, thread) = send(
+            &app,
+            json_request(
+                "POST",
+                "/v1/threads",
+                Some(json!({ "title": "ops signals" })),
+                Some(&credential),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{thread}");
+        thread["id"].as_str().expect("thread id").to_owned()
+    };
+
+    sqlx::query(
+        "INSERT INTO outbox (id, aggregatetype, aggregateid, type, payload, created_at)
+         VALUES ($1, 'thread', $2, 'thread_created', '{}'::jsonb, now() - interval '2 minutes')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(&thread_id)
+    .execute(&pool)
+    .await
+    .expect("insert aged outbox row");
+
+    sqlx::query("DELETE FROM dispatcher_progress")
+        .execute(&pool)
+        .await
+        .expect("clear dispatcher progress");
+
+    let expired_task = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO tasks (
+             id, thread_id, status, spec, claimed_by, claim_version, lease_until, attempts
+         )
+         VALUES ($1, $2::uuid, 'claimed', '{}'::jsonb, $3, 1, now() - interval '2 minutes', 1)",
+    )
+    .bind(expired_task)
+    .bind(&thread_id)
+    .bind(&owner)
+    .execute(&pool)
+    .await
+    .expect("insert expired lease");
+
+    let hot_task = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO tasks (id, thread_id, status, spec, tokens_spent)
+         VALUES ($1, $2::uuid, 'open', '{}'::jsonb, 100000)",
+    )
+    .bind(hot_task)
+    .bind(&thread_id)
+    .execute(&pool)
+    .await
+    .expect("insert high token task");
+
+    let (status, snapshot) = send(
+        &app,
+        json_request("GET", "/v1/ops", None, Some(&credential)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{snapshot}");
+    assert_eq!(snapshot["healthy"], false);
+    assert_eq!(snapshot["signals"]["outbox_age"]["healthy"], false);
+    assert!(
+        snapshot["signals"]["outbox_age"]["age_secs"]
+            .as_i64()
+            .unwrap_or(0)
+            >= 30
+    );
+    assert_eq!(snapshot["signals"]["dispatcher_lag"]["healthy"], false);
+    assert_eq!(snapshot["signals"]["expired_leases"]["healthy"], false);
+    assert!(
+        snapshot["signals"]["expired_leases"]["count"]
+            .as_i64()
+            .unwrap_or(0)
+            >= 1
+    );
+    assert_eq!(snapshot["signals"]["tokens_per_task"]["healthy"], false);
+    assert!(
+        snapshot["signals"]["tokens_per_task"]["max_tokens_spent"]
+            .as_i64()
+            .unwrap_or(0)
+            >= 100000
+    );
+    let alerts = snapshot["alerts"].as_array().expect("alerts");
+    for signal in [
+        "outbox_age",
+        "dispatcher_lag",
+        "expired_leases",
+        "tokens_per_task",
+    ] {
+        assert!(
+            alerts.iter().any(|alert| alert["signal"] == signal),
+            "missing alert for {signal} in {alerts:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ops_snapshot_under_modest_load() {
+    let Some((app, pool)) = setup().await else {
+        eprintln!("skipping ops_snapshot_under_modest_load: DATABASE_URL is not set");
+        return;
+    };
+    let _guard = OPS_LOCK.lock().await;
+
+    let owner = unique_id("ops-load");
+    let (_created, credential) = register(&app, &owner).await;
+    let (status, thread) = send(
+        &app,
+        json_request(
+            "POST",
+            "/v1/threads",
+            Some(json!({ "title": "ops load" })),
+            Some(&credential),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{thread}");
+    let thread_id = thread["id"].as_str().expect("thread id");
+
+    for _ in 0..200 {
+        sqlx::query(
+            "INSERT INTO outbox (id, aggregatetype, aggregateid, type, payload)
+             VALUES ($1, 'thread', $2, 'thread_created', '{}'::jsonb)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(thread_id)
+        .execute(&pool)
+        .await
+        .expect("insert outbox row");
+        sqlx::query(
+            "INSERT INTO tasks (id, thread_id, status, spec, tokens_spent)
+             VALUES ($1, $2::uuid, 'open', '{}'::jsonb, 1)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(thread_id)
+        .execute(&pool)
+        .await
+        .expect("insert task");
+    }
+
+    let started = std::time::Instant::now();
+    let (status, snapshot) = send(
+        &app,
+        json_request("GET", "/v1/ops", None, Some(&credential)),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert_eq!(status, StatusCode::OK, "{snapshot}");
+    assert!(
+        snapshot["signals"]["outbox_age"]["unpublished_count"]
+            .as_i64()
+            .unwrap_or(0)
+            >= 200
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "ops snapshot took {elapsed:?} under a modest load"
+    );
 }
