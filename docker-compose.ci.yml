@@ -1,0 +1,8 @@
+# CI-only override: cache Docker layers in GitHub Actions.
+services:
+  dev:
+    build:
+      cache_from:
+        - type=gha
+      cache_to:
+        - type=gha,mode=max
