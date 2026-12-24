@@ -11,11 +11,23 @@
 //!
 //! The sweeper crate reopens expired leases; this crate owns the claim-version
 //! checks those updates must preserve.
+//!
+//! Complete `result` and fail `reason` are stored on the outbox event payload.
+//! The `tasks` table and the OpenAPI `Task` schema have no columns for them.
 
-use corkboard_core::{ClaimVersion, DEFAULT_LEASE_SECS, MAX_CLAIM_ATTEMPTS, TaskId, ThreadId};
+mod error;
+mod store;
+
+use corkboard_core::{
+    ClaimVersion, DEFAULT_LEASE_SECS, MAX_CLAIM_ATTEMPTS, Task, TaskId, ThreadId,
+};
+use serde_json::Value;
+use sqlx::PgPool;
+
+pub use error::TaskError;
 
 /// How `claim_task` selects work.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClaimTarget {
     /// Claim one specific open task.
     Task(TaskId),
@@ -23,11 +35,78 @@ pub enum ClaimTarget {
     Next { thread_id: Option<ThreadId> },
 }
 
+impl ClaimTarget {
+    /// Claim the next open task on any thread.
+    pub fn next() -> Self {
+        Self::Next { thread_id: None }
+    }
+
+    /// Claim the next open task on one thread.
+    pub fn next_on_thread(thread_id: ThreadId) -> Self {
+        Self::Next {
+            thread_id: Some(thread_id),
+        }
+    }
+}
+
 /// Inputs for a heartbeat, complete, or fail call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClaimGuard {
     pub task_id: TaskId,
     pub claim_version: ClaimVersion,
+}
+
+/// Claim a specific open task, or the next open task.
+///
+/// A successful claim sets `status = 'claimed'`, records `claimed_by`,
+/// increments `claim_version` and `attempts`, and sets `lease_until`. The
+/// matching `task_claimed` outbox row is written in the same transaction.
+pub async fn claim_task(
+    pool: &PgPool,
+    agent_id: &str,
+    target: ClaimTarget,
+    lease_seconds: Option<i64>,
+) -> Result<Task, TaskError> {
+    store::claim_task(pool, agent_id, target, lease_seconds).await
+}
+
+/// Extend the lease on a claimed task.
+///
+/// The update matches `id`, `status = 'claimed'`, `claimed_by`, and
+/// `claim_version`. Zero updated rows is [`TaskError::LostClaim`].
+pub async fn heartbeat(
+    pool: &PgPool,
+    agent_id: &str,
+    guard: ClaimGuard,
+    lease_seconds: Option<i64>,
+) -> Result<Task, TaskError> {
+    store::heartbeat(pool, agent_id, guard, lease_seconds).await
+}
+
+/// Mark a claimed task done.
+///
+/// `result` is stored on the `task_completed` outbox payload. Zero updated rows
+/// is [`TaskError::LostClaim`].
+pub async fn complete_task(
+    pool: &PgPool,
+    agent_id: &str,
+    guard: ClaimGuard,
+    result: Option<Value>,
+) -> Result<Task, TaskError> {
+    store::complete_task(pool, agent_id, guard, result).await
+}
+
+/// Mark a claimed task failed.
+///
+/// `reason` is stored on the `task_failed` outbox payload. Zero updated rows is
+/// [`TaskError::LostClaim`].
+pub async fn fail_task(
+    pool: &PgPool,
+    agent_id: &str,
+    guard: ClaimGuard,
+    reason: Option<String>,
+) -> Result<Task, TaskError> {
+    store::fail_task(pool, agent_id, guard, reason).await
 }
 
 /// Default lease used when the caller does not request one.
@@ -51,12 +130,4 @@ pub fn version() -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn defaults_match_core_contract() {
-        assert_eq!(default_lease_secs(), 60);
-        assert_eq!(max_claim_attempts(), 3);
-    }
-}
+mod tests;
