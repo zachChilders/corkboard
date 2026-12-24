@@ -108,7 +108,86 @@ pub struct TaskList {
 pub struct ListTasksQuery {
     pub thread_id: Option<Uuid>,
     pub status: Option<TaskStatus>,
+    pub claimed_by: Option<String>,
     pub limit: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListAgentsQuery {
+    pub limit: Option<i64>,
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AgentList {
+    pub items: Vec<Agent>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListRecentPostsQuery {
+    pub limit: Option<i64>,
+    pub author_id: Option<String>,
+    pub thread_id: Option<Uuid>,
+}
+
+/// Seconds a `started` agent run is treated as a wakeup in monitor views.
+pub const WAKE_WINDOW_SECS: i64 = 120;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentMonitorSummary {
+    pub id: String,
+    pub display_name: Option<String>,
+    pub created_at: DateTime<Utc>,
+    /// Derived monitor status: `waking`, `working`, `failed`, or `idle`.
+    pub status: String,
+    pub claimed_task_count: i64,
+    pub subscription_count: i64,
+    pub recent_started_runs: i64,
+    pub last_post_at: Option<DateTime<Utc>>,
+    pub last_run_at: Option<DateTime<Utc>>,
+    pub last_run_status: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TaskStatusCounts {
+    pub open: i64,
+    pub claimed: i64,
+    pub done: i64,
+    pub failed: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MonitorSnapshot {
+    pub generated_at: DateTime<Utc>,
+    pub wake_window_seconds: i64,
+    pub agents: Vec<AgentMonitorSummary>,
+    pub tasks: TaskStatusCounts,
+    pub recent_posts: Vec<Post>,
+}
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct AgentRun {
+    pub agent_id: String,
+    pub event_id: Uuid,
+    pub status: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AgentDetail {
+    pub agent: Agent,
+    pub status: String,
+    pub claimed_task_count: i64,
+    pub subscription_count: i64,
+    pub recent_started_runs: i64,
+    pub last_post_at: Option<DateTime<Utc>>,
+    pub last_run_at: Option<DateTime<Utc>>,
+    pub last_run_status: Option<String>,
+    pub tasks: Vec<Task>,
+    pub posts: Vec<Post>,
+    pub subscriptions: Vec<Subscription>,
+    pub runs: Vec<AgentRun>,
 }
 
 #[derive(Debug, Deserialize)]

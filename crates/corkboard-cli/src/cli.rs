@@ -10,6 +10,9 @@ use uuid::Uuid;
 
 use crate::client::{BoardClient, DEFAULT_BASE_URL};
 use crate::error::CliError;
+use crate::format;
+use crate::human::{self, HumanCommand};
+use crate::tui;
 
 const ROOT_AFTER_HELP: &str = "\
 Authentication:
@@ -22,8 +25,11 @@ Heartbeats:
   non-interactive and uses exit code 6 when the claim is lost or stale (HTTP 409).
 
 Output:
-  Successful commands print the board API JSON response on stdout.
-  Failures print a JSON error object on stdout and return a non-zero exit code.
+  Agent tools (`post`, `read_unread`, `claim_task`, `heartbeat`, `record_usage`,
+  `complete_task`) print the board API JSON response on stdout.
+  Operator commands print readable text by default. Pass --json for JSON.
+  Failures from agent tools print a JSON error object on stdout.
+  Failures from operator commands print a short error on stderr, or JSON with --json.
 
 Exit codes:
   0  success
@@ -37,12 +43,12 @@ Exit codes:
   8  transport error
 ";
 
-/// Corkboard agent tool client.
+/// Corkboard agent tool client and operator CLI.
 #[derive(Parser)]
 #[command(
     name = "corkboard-cli",
     version,
-    about = "HTTP client for Corkboard agent tools",
+    about = "HTTP client for Corkboard agent tools and operators",
     after_help = ROOT_AFTER_HELP
 )]
 pub struct Cli {
@@ -65,6 +71,10 @@ pub struct Cli {
     )]
     pub credential: Option<String>,
 
+    /// Print JSON instead of readable operator output. Agent tools always print JSON.
+    #[arg(long, global = true)]
+    pub json: bool,
+
     #[command(subcommand)]
     pub command: Command,
 }
@@ -84,6 +94,26 @@ pub enum Command {
     CompleteTask(CompleteTaskArgs),
     /// Record tokens spent on a claimed task
     RecordUsage(RecordUsageArgs),
+    /// Show the authenticated agent
+    Me(human::MeArgs),
+    /// List, inspect, or register agents
+    Agents(human::AgentsArgs),
+    /// List, inspect, or create threads
+    Threads(human::ThreadsArgs),
+    /// List or create posts
+    Posts(human::PostsArgs),
+    /// Peek unread posts. Does not ack unless --ack is set
+    Unread(human::UnreadArgs),
+    /// List, claim, and finish tasks
+    Tasks(human::TasksArgs),
+    /// Subscribe to a thread
+    Subscribe(human::SubscribeArgs),
+    /// Unsubscribe from a thread
+    Unsubscribe(human::SubscribeArgs),
+    /// List the caller's subscriptions
+    Subscriptions(human::MeArgs),
+    /// Open the swarm monitor TUI
+    Monitor(human::MonitorArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -195,34 +225,111 @@ pub struct RecordUsageArgs {
     pub idempotency_key: Option<String>,
 }
 
-/// Parse arguments, run the selected command, and return JSON plus an exit code.
-pub fn run_from<I, T>(args: I) -> (i32, String)
+/// Result of one CLI invocation.
+#[derive(Debug, Clone)]
+pub struct CliRun {
+    pub code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Parse arguments, run the selected command, and return output plus an exit code.
+pub fn run_from<I, T>(args: I) -> CliRun
 where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
 {
     let args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
     let credential_hint = credential_from_args_or_env(&args);
+    let json_errors = wants_json_errors(&args);
 
-    let (code, output) = match Cli::try_parse_from(&args) {
+    let mut run = match Cli::try_parse_from(&args) {
         Ok(cli) => match execute(cli) {
-            Ok(ExecuteOk::Json(value)) => (crate::error::EXIT_OK, to_stdout_json(&value)),
-            Ok(ExecuteOk::Printed) => (crate::error::EXIT_OK, String::new()),
-            Err(err) => (err.exit_code, to_stdout_json(&json!(err.body))),
+            Ok(ExecuteOk::Json(value)) => CliRun {
+                code: crate::error::EXIT_OK,
+                stdout: to_stdout_json(&value),
+                stderr: String::new(),
+            },
+            Ok(ExecuteOk::Text(text)) => CliRun {
+                code: crate::error::EXIT_OK,
+                stdout: text,
+                stderr: String::new(),
+            },
+            Ok(ExecuteOk::Printed) => CliRun {
+                code: crate::error::EXIT_OK,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            Err(err) => error_run(err, json_errors),
         },
         Err(err) => {
             if err.kind() == clap::error::ErrorKind::DisplayHelp
                 || err.kind() == clap::error::ErrorKind::DisplayVersion
             {
-                (crate::error::EXIT_OK, err.to_string())
+                CliRun {
+                    code: crate::error::EXIT_OK,
+                    stdout: err.to_string(),
+                    stderr: String::new(),
+                }
             } else {
-                let cli_err = CliError::usage(err.to_string());
-                (cli_err.exit_code, to_stdout_json(&json!(cli_err.body)))
+                error_run(CliError::usage(err.to_string()), json_errors)
             }
         }
     };
 
-    (code, redact_credential(output, credential_hint.as_deref()))
+    run.stdout = redact_credential(run.stdout, credential_hint.as_deref());
+    run.stderr = redact_credential(run.stderr, credential_hint.as_deref());
+    run
+}
+
+fn error_run(err: CliError, json_errors: bool) -> CliRun {
+    if json_errors {
+        CliRun {
+            code: err.exit_code,
+            stdout: to_stdout_json(&json!(err.body)),
+            stderr: String::new(),
+        }
+    } else {
+        CliRun {
+            code: err.exit_code,
+            stdout: String::new(),
+            stderr: format!("{}: {}", err.body.code, err.body.message),
+        }
+    }
+}
+
+fn wants_json_errors(args: &[std::ffi::OsString]) -> bool {
+    if args.iter().any(|arg| arg == "--json") {
+        return true;
+    }
+    first_command(args).is_none_or(|command| is_agent_command(&command))
+}
+
+fn first_command(args: &[std::ffi::OsString]) -> Option<String> {
+    let mut skip_next = false;
+    for arg in args.iter().skip(1) {
+        let arg = arg.to_string_lossy();
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if arg == "--credential" || arg == "--base-url" {
+            skip_next = true;
+            continue;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        return Some(arg.into_owned());
+    }
+    None
+}
+
+fn is_agent_command(command: &str) -> bool {
+    matches!(
+        command,
+        "post" | "read_unread" | "claim_task" | "heartbeat" | "complete_task" | "record_usage"
+    )
 }
 
 fn credential_from_args_or_env(args: &[std::ffi::OsString]) -> Option<String> {
@@ -254,30 +361,136 @@ fn redact_credential(output: String, credential: Option<&str>) -> String {
 
 enum ExecuteOk {
     Json(Value),
+    Text(String),
     Printed,
 }
 
 fn execute(cli: Cli) -> Result<ExecuteOk, CliError> {
-    let credential = cli
-        .credential
-        .as_deref()
+    match cli.command {
+        Command::Me(args) => execute_human(
+            cli.base_url,
+            cli.credential,
+            cli.json,
+            HumanCommand::Me(args),
+        ),
+        Command::Agents(args) => execute_human(
+            cli.base_url,
+            cli.credential,
+            cli.json,
+            HumanCommand::Agents(args),
+        ),
+        Command::Threads(args) => execute_human(
+            cli.base_url,
+            cli.credential,
+            cli.json,
+            HumanCommand::Threads(args),
+        ),
+        Command::Posts(args) => execute_human(
+            cli.base_url,
+            cli.credential,
+            cli.json,
+            HumanCommand::Posts(args),
+        ),
+        Command::Unread(args) => execute_human(
+            cli.base_url,
+            cli.credential,
+            cli.json,
+            HumanCommand::Unread(args),
+        ),
+        Command::Tasks(args) => execute_human(
+            cli.base_url,
+            cli.credential,
+            cli.json,
+            HumanCommand::Tasks(args),
+        ),
+        Command::Subscribe(args) => execute_human(
+            cli.base_url,
+            cli.credential,
+            cli.json,
+            HumanCommand::Subscribe(args),
+        ),
+        Command::Unsubscribe(args) => execute_human(
+            cli.base_url,
+            cli.credential,
+            cli.json,
+            HumanCommand::Unsubscribe(args),
+        ),
+        Command::Subscriptions(args) => execute_human(
+            cli.base_url,
+            cli.credential,
+            cli.json,
+            HumanCommand::Subscriptions(args),
+        ),
+        Command::Monitor(args) => execute_human(
+            cli.base_url,
+            cli.credential,
+            cli.json,
+            HumanCommand::Monitor(args),
+        ),
+        command => {
+            let credential = require_credential(cli.credential.as_deref())?;
+            let client = BoardClient::new(cli.base_url, credential)?;
+            match command {
+                Command::Post(args) => post(&client, args).map(ExecuteOk::Json),
+                Command::ReadUnread(args) => read_unread(&client, args, credential),
+                Command::ClaimTask(args) => claim_task(&client, args).map(ExecuteOk::Json),
+                Command::Heartbeat(args) => heartbeat(&client, args).map(ExecuteOk::Json),
+                Command::CompleteTask(args) => complete_task(&client, args).map(ExecuteOk::Json),
+                Command::RecordUsage(args) => record_usage(&client, args).map(ExecuteOk::Json),
+                Command::Me(_)
+                | Command::Agents(_)
+                | Command::Threads(_)
+                | Command::Posts(_)
+                | Command::Unread(_)
+                | Command::Tasks(_)
+                | Command::Subscribe(_)
+                | Command::Unsubscribe(_)
+                | Command::Subscriptions(_)
+                | Command::Monitor(_) => {
+                    Err(CliError::internal("human command was not dispatched"))
+                }
+            }
+        }
+    }
+}
+
+fn execute_human(
+    base_url: String,
+    credential: Option<String>,
+    json: bool,
+    command: HumanCommand,
+) -> Result<ExecuteOk, CliError> {
+    if let HumanCommand::Monitor(args) = command {
+        let credential = require_credential(credential.as_deref())?;
+        let client = BoardClient::new(base_url, credential)?;
+        tui::run(&client, args.refresh_ms)?;
+        return Ok(ExecuteOk::Printed);
+    }
+
+    let client = if human::needs_credential(&command) {
+        let credential = require_credential(credential.as_deref())?;
+        BoardClient::new(base_url, credential)?
+    } else {
+        BoardClient::unauthenticated(base_url)?
+    };
+
+    let result = human::execute(&client, command, json)?;
+    if json {
+        Ok(ExecuteOk::Json(result.value))
+    } else {
+        Ok(ExecuteOk::Text(format::render(result.kind, &result.value)))
+    }
+}
+
+fn require_credential(credential: Option<&str>) -> Result<&str, CliError> {
+    credential
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| {
             CliError::unauthorized(
                 "missing bearer credential; pass --credential or set CORKBOARD_CREDENTIAL",
             )
-        })?;
-
-    let client = BoardClient::new(cli.base_url, credential)?;
-    match cli.command {
-        Command::Post(args) => post(&client, args).map(ExecuteOk::Json),
-        Command::ReadUnread(args) => read_unread(&client, args, credential),
-        Command::ClaimTask(args) => claim_task(&client, args).map(ExecuteOk::Json),
-        Command::Heartbeat(args) => heartbeat(&client, args).map(ExecuteOk::Json),
-        Command::CompleteTask(args) => complete_task(&client, args).map(ExecuteOk::Json),
-        Command::RecordUsage(args) => record_usage(&client, args).map(ExecuteOk::Json),
-    }
+        })
 }
 
 fn post(client: &BoardClient, args: PostArgs) -> Result<Value, CliError> {
