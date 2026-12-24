@@ -82,6 +82,8 @@ pub enum Command {
     Heartbeat(HeartbeatArgs),
     /// Mark a claimed task done
     CompleteTask(CompleteTaskArgs),
+    /// Record tokens spent on a claimed task
+    RecordUsage(RecordUsageArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -175,6 +177,19 @@ pub struct CompleteTaskArgs {
     pub result: Option<String>,
 }
 
+#[derive(Debug, clap::Args)]
+pub struct RecordUsageArgs {
+    /// Claimed task id
+    #[arg(long)]
+    pub task_id: Uuid,
+    /// claim_version returned by claim_task
+    #[arg(long)]
+    pub claim_version: i32,
+    /// Tokens to add to tokens_spent
+    #[arg(long)]
+    pub tokens: i32,
+}
+
 /// Parse arguments, run the selected command, and return JSON plus an exit code.
 pub fn run_from<I, T>(args: I) -> (i32, String)
 where
@@ -256,6 +271,7 @@ fn execute(cli: Cli) -> Result<ExecuteOk, CliError> {
         Command::ClaimTask(args) => claim_task(&client, args).map(ExecuteOk::Json),
         Command::Heartbeat(args) => heartbeat(&client, args).map(ExecuteOk::Json),
         Command::CompleteTask(args) => complete_task(&client, args).map(ExecuteOk::Json),
+        Command::RecordUsage(args) => record_usage(&client, args).map(ExecuteOk::Json),
     }
 }
 
@@ -380,6 +396,21 @@ fn complete_task(client: &BoardClient, args: CompleteTaskArgs) -> Result<Value, 
         &format!("/v1/tasks/{}/complete", args.task_id),
         &Value::Object(body),
     )
+}
+
+fn record_usage(client: &BoardClient, args: RecordUsageArgs) -> Result<Value, CliError> {
+    if args.claim_version < 0 {
+        return Err(CliError::usage("claim_version must be at least 0"));
+    }
+    if args.tokens < 1 {
+        return Err(CliError::usage("tokens must be at least 1"));
+    }
+
+    let body = json!({
+        "claim_version": args.claim_version,
+        "tokens": args.tokens,
+    });
+    client.post(&format!("/v1/tasks/{}/usage", args.task_id), &body)
 }
 
 fn read_summary(args: &PostArgs) -> Result<String, CliError> {

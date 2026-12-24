@@ -1,7 +1,7 @@
 //! HTTP routes owned by the board API slice.
 //!
-//! Claim, heartbeat, complete, and fail call `corkboard-tasks`. This crate
-//! maps HTTP onto those functions and does not issue claim SQL.
+//! Claim, heartbeat, usage, complete, and fail call `corkboard-tasks`. This
+//! crate maps HTTP onto those functions and does not issue claim SQL.
 
 use std::collections::HashMap;
 
@@ -11,7 +11,9 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use corkboard_core::{Agent, EventType, Post, Task, Thread};
+use corkboard_core::{
+    Agent, EventType, MAX_HOP_LIMIT, Post, Task, Thread, hop_limit_reached, next_hop_count,
+};
 use corkboard_tasks::{ClaimGuard, ClaimTarget};
 use serde_json::json;
 use uuid::Uuid;
@@ -21,9 +23,9 @@ use crate::error::{ApiError, is_unique_violation};
 use crate::models::{
     ClaimTaskRequest, CompleteTaskRequest, CreateAgentRequest, CreateAgentResponse,
     CreatePostRequest, CreateTaskRequest, CreateThreadRequest, FailTaskRequest, HeartbeatRequest,
-    ListPostsQuery, ListQuery, ListTasksQuery, PostList, PostRow, Subscription, SubscriptionList,
-    TaskList, TaskRow, ThreadList, ThreadRow, UnreadQuery, UnreadResponse, UnreadThread,
-    parse_limit, require_nonempty,
+    ListPostsQuery, ListQuery, ListTasksQuery, PostList, PostRow, RecordUsageRequest, Subscription,
+    SubscriptionList, TaskList, TaskRow, ThreadList, ThreadRow, UnreadQuery, UnreadResponse,
+    UnreadThread, parse_limit, require_nonempty,
 };
 use crate::outbox::insert_outbox;
 use crate::state::{AppState, PendingDelivery};
@@ -49,6 +51,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/tasks/claim", post(claim_task_route))
         .route("/v1/tasks/{task_id}", get(get_task))
         .route("/v1/tasks/{task_id}/heartbeat", post(heartbeat_task))
+        .route("/v1/tasks/{task_id}/usage", post(record_usage_route))
         .route("/v1/tasks/{task_id}/complete", post(complete_task_route))
         .route("/v1/tasks/{task_id}/fail", post(fail_task_route))
         .with_state(state)
@@ -307,6 +310,19 @@ async fn create_post(
         return Err(ApiError::not_found("thread not found"));
     }
 
+    let thread_max: Option<i32> =
+        sqlx::query_scalar("SELECT MAX(hop_count) FROM posts WHERE thread_id = $1")
+            .bind(thread_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let hop_count = next_hop_count(thread_max, body.hop_count);
+    if hop_limit_reached(hop_count) {
+        return Err(ApiError::conflict(
+            "hop_limit_exceeded",
+            format!("post hop_count {hop_count} is at or over the hop limit of {MAX_HOP_LIMIT}"),
+        ));
+    }
+
     let row = sqlx::query_as::<_, PostRow>(
         "INSERT INTO posts (thread_id, author_id, kind, summary, artifact_url, hop_count)
          VALUES ($1, $2, $3, $4, $5, $6)
@@ -317,7 +333,7 @@ async fn create_post(
     .bind(body.kind.as_str())
     .bind(body.summary.trim())
     .bind(body.artifact_url.as_deref())
-    .bind(body.hop_count)
+    .bind(hop_count)
     .fetch_one(&mut *tx)
     .await?;
 
@@ -599,7 +615,7 @@ async fn load_thread(state: &AppState, thread_id: Uuid) -> Result<Thread, ApiErr
 }
 
 const TASK_COLUMNS: &str = "id, thread_id, status, spec, claimed_by, claim_version, \
-     lease_until, attempts, token_budget, result, reason, created_at, updated_at";
+     lease_until, attempts, token_budget, tokens_spent, result, reason, created_at, updated_at";
 
 async fn list_tasks(
     State(state): State<AppState>,
@@ -717,6 +733,26 @@ async fn heartbeat_task(
             claim_version: body.claim_version,
         },
         body.lease_seconds,
+    )
+    .await?;
+    Ok(Json(task))
+}
+
+async fn record_usage_route(
+    State(state): State<AppState>,
+    AuthAgent(agent): AuthAgent,
+    Path(task_id): Path<Uuid>,
+    body: Result<Json<RecordUsageRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Task>, ApiError> {
+    let Json(body) = body.map_err(|error| ApiError::bad_request(error.body_text()))?;
+    let task = corkboard_tasks::record_usage(
+        &state.pool,
+        &agent.id,
+        ClaimGuard {
+            task_id,
+            claim_version: body.claim_version,
+        },
+        body.tokens,
     )
     .await?;
     Ok(Json(task))

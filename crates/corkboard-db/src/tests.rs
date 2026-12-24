@@ -171,13 +171,13 @@ async fn claimed_tasks_require_claimer_and_lease() {
         "claimed tasks must set claimed_by and lease_until"
     );
 
-    let outcome_columns: (Option<serde_json::Value>, Option<String>) =
-        sqlx::query_as("SELECT result, reason FROM tasks WHERE id = $1")
+    let outcome_columns: (Option<serde_json::Value>, Option<String>, i32) =
+        sqlx::query_as("SELECT result, reason, tokens_spent FROM tasks WHERE id = $1")
             .bind(task_id)
             .fetch_one(&pool)
             .await
-            .expect("result and reason columns exist");
-    assert_eq!(outcome_columns, (None, None));
+            .expect("result, reason, and tokens_spent columns exist");
+    assert_eq!(outcome_columns, (None, None, 0));
 
     sqlx::query(
         "UPDATE tasks

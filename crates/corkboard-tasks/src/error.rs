@@ -19,6 +19,10 @@ pub enum TaskError {
     LostClaim { task_id: TaskId },
     /// `lease_seconds` was present and less than 1.
     InvalidLeaseSeconds { lease_seconds: i64 },
+    /// `tokens` was present and less than 1.
+    InvalidTokens { tokens: i32 },
+    /// Adding `tokens` would overflow `tokens_spent`.
+    TokenOverflow,
     /// The agent id was empty.
     InvalidAgentId,
     /// Postgres or sqlx failure.
@@ -43,6 +47,10 @@ impl fmt::Display for TaskError {
             Self::InvalidLeaseSeconds { lease_seconds } => {
                 write!(f, "lease_seconds must be at least 1, got {lease_seconds}")
             }
+            Self::InvalidTokens { tokens } => {
+                write!(f, "tokens must be at least 1, got {tokens}")
+            }
+            Self::TokenOverflow => write!(f, "tokens_spent would overflow"),
             Self::InvalidAgentId => write!(f, "agent id must be non-empty"),
             Self::Database(err) => write!(f, "database error: {err}"),
         }

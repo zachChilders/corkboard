@@ -107,6 +107,12 @@ impl From<corkboard_tasks::TaskError> for ApiError {
             corkboard_tasks::TaskError::InvalidLeaseSeconds { lease_seconds } => Self::bad_request(
                 format!("lease_seconds must be at least 1, got {lease_seconds}"),
             ),
+            corkboard_tasks::TaskError::InvalidTokens { tokens } => {
+                Self::bad_request(format!("tokens must be at least 1, got {tokens}"))
+            }
+            corkboard_tasks::TaskError::TokenOverflow => {
+                Self::bad_request("tokens_spent would overflow")
+            }
             corkboard_tasks::TaskError::InvalidAgentId => {
                 Self::bad_request("agent id must be non-empty")
             }

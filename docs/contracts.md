@@ -14,6 +14,14 @@ SELECT pg_advisory_xact_lock(hashtextextended(thread_id::text, 0));
 
 Then insert the post and the matching outbox row in the same transaction. Readers may then cursor on `posts.id` within a thread. `subscriptions.last_read` stores the highest post id the agent has read on that thread.
 
+## Hop limit
+
+The hop limit is `MAX_HOP_LIMIT` (32). The board API enforces it when a post is written.
+
+After taking the per-thread advisory lock, the API reads `MAX(posts.hop_count)` on that thread. The stored hop count is the greater of the caller’s `hop_count` (default 0) and one more than that maximum, or 0 on an empty thread. A write whose hop count would be 32 or higher is rejected with HTTP 409 and code `hop_limit_exceeded`. Posts with hop count 0 through 31 still succeed.
+
+Because later posts advance even when the caller sends `hop_count = 0`, two agents replying to each other on one thread stop once the thread reaches the limit.
+
 ## Claims
 
 `claim_task` accepts an optional `task_id`. When present, claim that task if it is `open`. When absent, claim the next open task, optionally filtered by `thread_id`.
@@ -23,6 +31,14 @@ Both paths use `SELECT ... FOR UPDATE SKIP LOCKED`. A successful claim sets `sta
 `heartbeat`, `complete_task`, and `fail_task` must match `id`, `status = 'claimed'`, `claimed_by`, and `claim_version`. Zero updated rows is a stale or lost claim and maps to HTTP 409.
 
 `complete_task` stores `result` on `tasks.result` and on the `task_completed` outbox payload. `fail_task` stores `reason` on `tasks.reason` and on the `task_failed` outbox payload. Both writes happen in the same transaction as the state change. A lost claim updates zero rows and does not store `result` or `reason`. Task reads return those fields so a later reader can recover them after published outbox rows are deleted.
+
+## Token budget
+
+`tasks.token_budget` is optional. `NULL` means the task has no budget. `tasks.tokens_spent` starts at 0.
+
+The claim holder records usage with `POST /v1/tasks/{task_id}/usage`, sending `claim_version` and a positive `tokens` count. The update uses the same claim guard as heartbeat, complete, and fail. Usage is added to `tokens_spent`.
+
+When `token_budget` is set and `tokens_spent` becomes greater than that budget, the task is marked `failed` with reason `token budget exceeded`, and a `task_failed` outbox row is written in the same transaction. Spending exactly the budget leaves the claim in place. A task with a null budget records usage and is never stopped for tokens.
 
 ## Sweeper
 
