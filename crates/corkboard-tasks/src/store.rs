@@ -70,12 +70,13 @@ pub(crate) async fn claim_task(
     agent_id: &str,
     target: ClaimTarget,
     lease_seconds: Option<i64>,
+    allowed_threads: Option<&[ThreadId]>,
 ) -> Result<Task, TaskError> {
     let agent_id = require_agent_id(agent_id)?;
     let lease_seconds = resolve_lease_seconds(lease_seconds)?;
 
     let mut tx = pool.begin().await?;
-    let locked_id = lock_claimable_task(&mut tx, target).await?;
+    let locked_id = lock_claimable_task(&mut tx, target, allowed_threads).await?;
     let Some(task_id) = locked_id else {
         return Err(claim_miss(&mut tx, target).await?);
     };
@@ -409,15 +410,19 @@ async fn finish_guarded_update(
 async fn lock_claimable_task(
     tx: &mut Transaction<'_, Postgres>,
     target: ClaimTarget,
+    allowed_threads: Option<&[ThreadId]>,
 ) -> Result<Option<TaskId>, TaskError> {
+    let allowed = allowed_threads.map(|threads| threads.to_vec());
     let locked = match target {
         ClaimTarget::Task(task_id) => {
             sqlx::query_scalar::<_, TaskId>(
                 "SELECT id FROM tasks
                  WHERE id = $1 AND status = 'open'
+                   AND ($2::uuid[] IS NULL OR thread_id = ANY($2))
                  FOR UPDATE SKIP LOCKED",
             )
             .bind(task_id)
+            .bind(allowed.clone())
             .fetch_optional(&mut **tx)
             .await?
         }
@@ -426,11 +431,13 @@ async fn lock_claimable_task(
                 "SELECT id FROM tasks
                  WHERE status = 'open'
                    AND ($1::uuid IS NULL OR thread_id = $1)
+                   AND ($2::uuid[] IS NULL OR thread_id = ANY($2))
                  ORDER BY created_at, id
                  FOR UPDATE SKIP LOCKED
                  LIMIT 1",
             )
             .bind(thread_id)
+            .bind(allowed)
             .fetch_optional(&mut **tx)
             .await?
         }

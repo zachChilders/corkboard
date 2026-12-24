@@ -20,12 +20,17 @@
 //! Post inserts enforce `MAX_HOP_LIMIT` using `posts.hop_count`. Usage
 //! recording stops a task whose `tokens_spent` exceeds `token_budget`.
 //! Usage reports require `idempotency_key` so a retry does not count twice.
+//!
+//! Thread and task routes require a `thread_grants` row for the caller.
+//! Creating a thread grants the creator. Subscribing grants the caller.
+//! Monitor reads stay board-wide authenticated reads.
 
 mod auth;
 mod error;
 mod models;
 mod monitor;
 mod outbox;
+mod permissions;
 mod routes;
 mod state;
 

@@ -68,7 +68,21 @@ pub async fn claim_task(
     target: ClaimTarget,
     lease_seconds: Option<i64>,
 ) -> Result<Task, TaskError> {
-    store::claim_task(pool, agent_id, target, lease_seconds).await
+    store::claim_task(pool, agent_id, target, lease_seconds, None).await
+}
+
+/// Claim a task, considering only `allowed_threads`.
+///
+/// The board API uses this so an unfiltered `claim_task` cannot pick work
+/// from a thread the caller is not granted. An empty slice claims nothing.
+pub async fn claim_task_in_threads(
+    pool: &PgPool,
+    agent_id: &str,
+    target: ClaimTarget,
+    lease_seconds: Option<i64>,
+    allowed_threads: &[ThreadId],
+) -> Result<Task, TaskError> {
+    store::claim_task(pool, agent_id, target, lease_seconds, Some(allowed_threads)).await
 }
 
 /// Extend the lease on a claimed task.
