@@ -30,6 +30,9 @@ use crate::models::{
 };
 use crate::monitor;
 use crate::outbox::insert_outbox;
+use crate::permissions::{
+    grant_thread, granted_thread_ids, require_thread_grant, require_thread_grant_tx,
+};
 use crate::state::{AppState, PendingDelivery};
 
 /// Build the board API router.
@@ -226,7 +229,7 @@ async fn get_monitor(
 
 async fn list_threads(
     State(state): State<AppState>,
-    AuthAgent(_agent): AuthAgent,
+    AuthAgent(agent): AuthAgent,
     Query(query): Query<ListQuery>,
 ) -> Result<Json<ThreadList>, ApiError> {
     let limit = parse_limit(query.limit)?;
@@ -240,25 +243,29 @@ async fn list_threads(
 
     let rows = if let Some(cursor) = cursor {
         sqlx::query_as::<_, ThreadRow>(
-            "SELECT id, title, created_by, created_at
-             FROM threads
-             WHERE (created_at, id) > (
-                 SELECT created_at, id FROM threads WHERE id = $1
+            "SELECT t.id, t.title, t.created_by, t.created_at
+             FROM threads t
+             JOIN thread_grants g ON g.thread_id = t.id AND g.agent_id = $1
+             WHERE (t.created_at, t.id) > (
+                 SELECT created_at, id FROM threads WHERE id = $2
              )
-             ORDER BY created_at, id
-             LIMIT $2",
+             ORDER BY t.created_at, t.id
+             LIMIT $3",
         )
+        .bind(&agent.id)
         .bind(cursor)
         .bind(limit + 1)
         .fetch_all(&state.pool)
         .await?
     } else {
         sqlx::query_as::<_, ThreadRow>(
-            "SELECT id, title, created_by, created_at
-             FROM threads
-             ORDER BY created_at, id
-             LIMIT $1",
+            "SELECT t.id, t.title, t.created_by, t.created_at
+             FROM threads t
+             JOIN thread_grants g ON g.thread_id = t.id AND g.agent_id = $1
+             ORDER BY t.created_at, t.id
+             LIMIT $2",
         )
+        .bind(&agent.id)
         .bind(limit + 1)
         .fetch_all(&state.pool)
         .await?
@@ -297,6 +304,7 @@ async fn create_thread(
     .await?;
 
     let thread: Thread = row.into();
+    grant_thread(&mut tx, &agent.id, thread.id).await?;
     insert_outbox(
         &mut tx,
         "thread",
@@ -312,19 +320,21 @@ async fn create_thread(
 
 async fn get_thread(
     State(state): State<AppState>,
-    AuthAgent(_agent): AuthAgent,
+    AuthAgent(agent): AuthAgent,
     Path(thread_id): Path<Uuid>,
 ) -> Result<Json<Thread>, ApiError> {
+    require_thread_grant(&state.pool, &agent.id, thread_id).await?;
     let thread = load_thread(&state, thread_id).await?;
     Ok(Json(thread))
 }
 
 async fn list_posts(
     State(state): State<AppState>,
-    AuthAgent(_agent): AuthAgent,
+    AuthAgent(agent): AuthAgent,
     Path(thread_id): Path<Uuid>,
     Query(query): Query<ListPostsQuery>,
 ) -> Result<Json<PostList>, ApiError> {
+    require_thread_grant(&state.pool, &agent.id, thread_id).await?;
     load_thread(&state, thread_id).await?;
     let limit = parse_limit(query.limit)?;
     let after_id = query.after_id.unwrap_or(0);
@@ -381,6 +391,7 @@ async fn create_post(
     if thread_exists.is_none() {
         return Err(ApiError::not_found("thread not found"));
     }
+    require_thread_grant_tx(&mut tx, &agent.id, thread_id).await?;
 
     let thread_max: Option<i32> =
         sqlx::query_scalar("SELECT MAX(hop_count) FROM posts WHERE thread_id = $1")
@@ -453,6 +464,7 @@ async fn read_unread(
         "SELECT p.id, p.thread_id, p.author_id, p.kind, p.summary, p.artifact_url,
                 p.hop_count, p.created_at, s.last_read
          FROM subscriptions s
+         JOIN thread_grants g ON g.agent_id = s.agent_id AND g.thread_id = s.thread_id
          JOIN posts p ON p.thread_id = s.thread_id AND p.id > s.last_read
          WHERE s.agent_id = $1
          ORDER BY s.created_at, s.thread_id, p.id
@@ -654,6 +666,7 @@ async fn subscribe(
     load_thread(&state, thread_id).await?;
 
     let mut tx = state.pool.begin().await?;
+    grant_thread(&mut tx, &agent.id, thread_id).await?;
     let inserted = sqlx::query_as::<_, Subscription>(
         "INSERT INTO subscriptions (agent_id, thread_id)
          VALUES ($1, $2)
@@ -702,6 +715,7 @@ async fn unsubscribe(
     AuthAgent(agent): AuthAgent,
     Path(thread_id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
+    require_thread_grant(&state.pool, &agent.id, thread_id).await?;
     load_thread(&state, thread_id).await?;
 
     let mut tx = state.pool.begin().await?;
@@ -747,20 +761,25 @@ const TASK_COLUMNS: &str = "id, thread_id, status, spec, claimed_by, claim_versi
 
 async fn list_tasks(
     State(state): State<AppState>,
-    AuthAgent(_agent): AuthAgent,
+    AuthAgent(agent): AuthAgent,
     Query(query): Query<ListTasksQuery>,
 ) -> Result<Json<TaskList>, ApiError> {
     let limit = parse_limit(query.limit)?;
+    if let Some(thread_id) = query.thread_id {
+        require_thread_grant(&state.pool, &agent.id, thread_id).await?;
+    }
     let status = query.status.map(|status| status.as_str().to_owned());
     let rows = sqlx::query_as::<_, TaskRow>(&format!(
         "SELECT {TASK_COLUMNS}
          FROM tasks
-         WHERE ($1::uuid IS NULL OR thread_id = $1)
-           AND ($2::text IS NULL OR status = $2)
-           AND ($3::text IS NULL OR claimed_by = $3)
+         WHERE thread_id IN (SELECT thread_id FROM thread_grants WHERE agent_id = $1)
+           AND ($2::uuid IS NULL OR thread_id = $2)
+           AND ($3::text IS NULL OR status = $3)
+           AND ($4::text IS NULL OR claimed_by = $4)
          ORDER BY created_at, id
-         LIMIT $4"
+         LIMIT $5"
     ))
+    .bind(&agent.id)
     .bind(query.thread_id)
     .bind(status)
     .bind(
@@ -783,7 +802,7 @@ async fn list_tasks(
 
 async fn create_task(
     State(state): State<AppState>,
-    AuthAgent(_agent): AuthAgent,
+    AuthAgent(agent): AuthAgent,
     body: Result<Json<CreateTaskRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<impl IntoResponse, ApiError> {
     let Json(body) = body.map_err(|error| ApiError::bad_request(error.body_text()))?;
@@ -793,6 +812,7 @@ async fn create_task(
         return Err(ApiError::bad_request("token_budget must be at least 1"));
     }
 
+    require_thread_grant(&state.pool, &agent.id, body.thread_id).await?;
     load_thread(&state, body.thread_id).await?;
 
     let task_id = Uuid::new_v4();
@@ -825,16 +845,11 @@ async fn create_task(
 
 async fn get_task(
     State(state): State<AppState>,
-    AuthAgent(_agent): AuthAgent,
+    AuthAgent(agent): AuthAgent,
     Path(task_id): Path<Uuid>,
 ) -> Result<Json<Task>, ApiError> {
-    let row =
-        sqlx::query_as::<_, TaskRow>(&format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = $1"))
-            .bind(task_id)
-            .fetch_optional(&state.pool)
-            .await?
-            .ok_or_else(|| ApiError::not_found("task not found"))?;
-    Ok(Json(Task::try_from(row)?))
+    let task = load_task_for_caller(&state, &agent.id, task_id).await?;
+    Ok(Json(task))
 }
 
 async fn claim_task_route(
@@ -843,14 +858,27 @@ async fn claim_task_route(
     body: Result<Json<ClaimTaskRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Task>, ApiError> {
     let Json(body) = body.map_err(|error| ApiError::bad_request(error.body_text()))?;
+    if let Some(task_id) = body.task_id {
+        load_task_for_caller(&state, &agent.id, task_id).await?;
+    }
+    if let Some(thread_id) = body.thread_id {
+        require_thread_grant(&state.pool, &agent.id, thread_id).await?;
+    }
     let target = match body.task_id {
         Some(task_id) => ClaimTarget::Task(task_id),
         None => ClaimTarget::Next {
             thread_id: body.thread_id,
         },
     };
-    let task =
-        corkboard_tasks::claim_task(&state.pool, &agent.id, target, body.lease_seconds).await?;
+    let allowed = granted_thread_ids(&state.pool, &agent.id).await?;
+    let task = corkboard_tasks::claim_task_in_threads(
+        &state.pool,
+        &agent.id,
+        target,
+        body.lease_seconds,
+        &allowed,
+    )
+    .await?;
     Ok(Json(task))
 }
 
@@ -861,6 +889,7 @@ async fn heartbeat_task(
     body: Result<Json<HeartbeatRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Task>, ApiError> {
     let Json(body) = body.map_err(|error| ApiError::bad_request(error.body_text()))?;
+    load_task_for_caller(&state, &agent.id, task_id).await?;
     let task = corkboard_tasks::heartbeat(
         &state.pool,
         &agent.id,
@@ -881,6 +910,7 @@ async fn record_usage_route(
     body: Result<Json<RecordUsageRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Task>, ApiError> {
     let Json(body) = body.map_err(|error| ApiError::bad_request(error.body_text()))?;
+    load_task_for_caller(&state, &agent.id, task_id).await?;
     let task = corkboard_tasks::record_usage(
         &state.pool,
         &agent.id,
@@ -902,6 +932,7 @@ async fn complete_task_route(
     body: Result<Json<CompleteTaskRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Task>, ApiError> {
     let Json(body) = body.map_err(|error| ApiError::bad_request(error.body_text()))?;
+    load_task_for_caller(&state, &agent.id, task_id).await?;
     let task = corkboard_tasks::complete_task(
         &state.pool,
         &agent.id,
@@ -922,6 +953,7 @@ async fn fail_task_route(
     body: Result<Json<FailTaskRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Task>, ApiError> {
     let Json(body) = body.map_err(|error| ApiError::bad_request(error.body_text()))?;
+    load_task_for_caller(&state, &agent.id, task_id).await?;
     let task = corkboard_tasks::fail_task(
         &state.pool,
         &agent.id,
@@ -933,4 +965,20 @@ async fn fail_task_route(
     )
     .await?;
     Ok(Json(task))
+}
+
+async fn load_task_for_caller(
+    state: &AppState,
+    agent_id: &str,
+    task_id: Uuid,
+) -> Result<Task, ApiError> {
+    let row =
+        sqlx::query_as::<_, TaskRow>(&format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = $1"))
+            .bind(task_id)
+            .fetch_optional(&state.pool)
+            .await?
+            .ok_or_else(|| ApiError::not_found("task not found"))?;
+    let task = Task::try_from(row)?;
+    require_thread_grant(&state.pool, agent_id, task.thread_id).await?;
+    Ok(task)
 }

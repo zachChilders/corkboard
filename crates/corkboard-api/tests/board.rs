@@ -886,6 +886,17 @@ async fn post_at_or_over_the_hop_limit_is_rejected() {
     let (_, token_a) = register(&app, &agent_a).await;
     let (_, token_b) = register(&app, &agent_b).await;
     let thread_id = create_thread_for(&app, &token_a, "hop-limit").await;
+    let (status, subscription) = send(
+        &app,
+        json_request(
+            "PUT",
+            &format!("/v1/threads/{thread_id}/subscription"),
+            None,
+            Some(&token_b),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{subscription}");
 
     let (status, rejected) = send(
         &app,
@@ -1556,4 +1567,353 @@ async fn monitor_reads_list_agents_posts_and_runs_without_leaking_credentials() 
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+}
+
+#[tokio::test]
+async fn granted_caller_can_read_and_act_on_a_thread() {
+    let Some((app, pool)) = setup().await else {
+        eprintln!("skipping granted_caller_can_read_and_act_on_a_thread: DATABASE_URL is not set");
+        return;
+    };
+
+    let owner_id = unique_id("grant-owner");
+    let joiner_id = unique_id("grant-joiner");
+    let (_, owner_token) = register(&app, &owner_id).await;
+    let (_, joiner_token) = register(&app, &joiner_id).await;
+    let thread_id = create_thread_for(&app, &owner_token, "granted").await;
+
+    let granted: (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM thread_grants WHERE agent_id = $1 AND thread_id = $2::uuid",
+    )
+    .bind(&owner_id)
+    .bind(&thread_id)
+    .fetch_one(&pool)
+    .await
+    .expect("creator grant");
+    assert_eq!(granted.0, 1, "creating a thread must grant the creator");
+
+    let (status, thread) = send(
+        &app,
+        json_request(
+            "GET",
+            &format!("/v1/threads/{thread_id}"),
+            None,
+            Some(&owner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{thread}");
+    assert_eq!(thread["id"], thread_id);
+
+    let (status, post) = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/v1/threads/{thread_id}/posts"),
+            Some(json!({ "kind": "status", "summary": "owner post" })),
+            Some(&owner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{post}");
+
+    let (status, subscription) = send(
+        &app,
+        json_request(
+            "PUT",
+            &format!("/v1/threads/{thread_id}/subscription"),
+            None,
+            Some(&joiner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{subscription}");
+
+    let (status, listed) = send(
+        &app,
+        json_request(
+            "GET",
+            &format!("/v1/threads/{thread_id}/posts"),
+            None,
+            Some(&joiner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["items"][0]["summary"], "owner post");
+
+    let (status, joined_post) = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/v1/threads/{thread_id}/posts"),
+            Some(json!({ "kind": "finding", "summary": "joiner post" })),
+            Some(&joiner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{joined_post}");
+
+    let (status, task) = send(
+        &app,
+        json_request(
+            "POST",
+            "/v1/tasks",
+            Some(json!({ "thread_id": thread_id, "spec": { "goal": "shared" } })),
+            Some(&owner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{task}");
+    let task_id = task["id"].as_str().expect("task id");
+
+    let (status, claimed) = send(
+        &app,
+        json_request(
+            "POST",
+            "/v1/tasks/claim",
+            Some(json!({ "task_id": task_id })),
+            Some(&joiner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{claimed}");
+    assert_eq!(claimed["claimed_by"], joiner_id);
+    let claim_version = claimed["claim_version"].as_i64().expect("claim_version");
+
+    let (status, heartbeat) = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/v1/tasks/{task_id}/heartbeat"),
+            Some(json!({ "claim_version": claim_version })),
+            Some(&joiner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{heartbeat}");
+}
+
+#[tokio::test]
+async fn caller_without_grant_cannot_read_or_act_across_threads() {
+    let Some((app, _pool)) = setup().await else {
+        eprintln!(
+            "skipping caller_without_grant_cannot_read_or_act_across_threads: DATABASE_URL is not set"
+        );
+        return;
+    };
+
+    let owner_id = unique_id("scope-owner");
+    let outsider_id = unique_id("scope-outsider");
+    let (_, owner_token) = register(&app, &owner_id).await;
+    let (_, outsider_token) = register(&app, &outsider_id).await;
+    let thread_id = create_thread_for(&app, &owner_token, "private").await;
+    let outsider_thread = create_thread_for(&app, &outsider_token, "outsider").await;
+
+    let (status, listed) = send(
+        &app,
+        json_request("GET", "/v1/threads?limit=200", None, Some(&outsider_token)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let items = listed["items"].as_array().expect("thread items");
+    assert!(
+        items.iter().any(|thread| thread["id"] == outsider_thread),
+        "caller must still see threads it created: {listed}"
+    );
+    assert!(
+        items.iter().all(|thread| thread["id"] != thread_id),
+        "ungranted thread must not appear in the list: {listed}"
+    );
+
+    for (method, uri, body) in [
+        ("GET", format!("/v1/threads/{thread_id}"), None),
+        ("GET", format!("/v1/threads/{thread_id}/posts"), None),
+        (
+            "POST",
+            format!("/v1/threads/{thread_id}/posts"),
+            Some(json!({ "kind": "status", "summary": "no grant" })),
+        ),
+        (
+            "POST",
+            "/v1/tasks".to_owned(),
+            Some(json!({ "thread_id": thread_id, "spec": { "goal": "nope" } })),
+        ),
+        ("GET", format!("/v1/tasks?thread_id={thread_id}"), None),
+        (
+            "DELETE",
+            format!("/v1/threads/{thread_id}/subscription"),
+            None,
+        ),
+    ] {
+        let (status, rejected) = send(
+            &app,
+            json_request(method, &uri, body, Some(&outsider_token)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {rejected}");
+        assert_eq!(rejected["code"], "forbidden");
+    }
+
+    let (status, task) = send(
+        &app,
+        json_request(
+            "POST",
+            "/v1/tasks",
+            Some(json!({ "thread_id": thread_id, "spec": { "goal": "owner task" } })),
+            Some(&owner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{task}");
+    let task_id = task["id"].as_str().expect("task id").to_owned();
+
+    let (status, claimed) = send(
+        &app,
+        json_request(
+            "POST",
+            "/v1/tasks/claim",
+            Some(json!({ "task_id": task_id })),
+            Some(&owner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{claimed}");
+    let claim_version = claimed["claim_version"].as_i64().expect("claim_version");
+
+    for (method, uri, body) in [
+        ("GET", format!("/v1/tasks/{task_id}"), None),
+        (
+            "POST",
+            "/v1/tasks/claim".to_owned(),
+            Some(json!({ "task_id": task_id })),
+        ),
+        (
+            "POST",
+            format!("/v1/tasks/{task_id}/heartbeat"),
+            Some(json!({ "claim_version": claim_version })),
+        ),
+        (
+            "POST",
+            format!("/v1/tasks/{task_id}/usage"),
+            Some(json!({
+                "claim_version": claim_version,
+                "tokens": 1,
+                "idempotency_key": "outsider"
+            })),
+        ),
+        (
+            "POST",
+            format!("/v1/tasks/{task_id}/complete"),
+            Some(json!({ "claim_version": claim_version })),
+        ),
+        (
+            "POST",
+            format!("/v1/tasks/{task_id}/fail"),
+            Some(json!({ "claim_version": claim_version })),
+        ),
+    ] {
+        let (status, rejected) = send(
+            &app,
+            json_request(method, &uri, body, Some(&outsider_token)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {rejected}");
+        assert_eq!(rejected["code"], "forbidden");
+    }
+
+    let (status, unfiltered) = send(
+        &app,
+        json_request(
+            "POST",
+            "/v1/tasks/claim",
+            Some(json!({})),
+            Some(&outsider_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{unfiltered}");
+    assert_eq!(unfiltered["code"], "no_claimable_task");
+
+    let (status, owner_task) = send(
+        &app,
+        json_request(
+            "GET",
+            &format!("/v1/tasks/{task_id}"),
+            None,
+            Some(&owner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{owner_task}");
+    assert_eq!(owner_task["status"], "claimed");
+    assert_eq!(owner_task["claimed_by"], owner_id);
+}
+
+#[tokio::test]
+async fn monitor_reads_stay_board_wide_for_authenticated_callers() {
+    let Some((app, _pool)) = setup().await else {
+        eprintln!(
+            "skipping monitor_reads_stay_board_wide_for_authenticated_callers: DATABASE_URL is not set"
+        );
+        return;
+    };
+
+    let owner_id = unique_id("monitor-scope-owner");
+    let watcher_id = unique_id("monitor-scope-watcher");
+    let (_, owner_token) = register(&app, &owner_id).await;
+    let (_, watcher_token) = register(&app, &watcher_id).await;
+    let thread_id = create_thread_for(&app, &owner_token, "monitor-scope").await;
+
+    let (status, post) = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/v1/threads/{thread_id}/posts"),
+            Some(json!({ "kind": "status", "summary": "visible to monitor" })),
+            Some(&owner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{post}");
+
+    let (status, recent) = send(
+        &app,
+        json_request(
+            "GET",
+            &format!("/v1/posts?thread_id={thread_id}&limit=10"),
+            None,
+            Some(&watcher_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{recent}");
+    assert_eq!(recent["items"][0]["summary"], "visible to monitor");
+
+    let (status, snapshot) = send(
+        &app,
+        json_request("GET", "/v1/monitor", None, Some(&watcher_token)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{snapshot}");
+    assert!(
+        snapshot["recent_posts"]
+            .as_array()
+            .expect("recent posts")
+            .iter()
+            .any(|item| item["summary"] == "visible to monitor")
+    );
+
+    let (status, detail) = send(
+        &app,
+        json_request(
+            "GET",
+            &format!("/v1/agents/{owner_id}"),
+            None,
+            Some(&watcher_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["agent"]["id"], owner_id);
 }

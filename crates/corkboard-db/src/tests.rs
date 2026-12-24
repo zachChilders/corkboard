@@ -60,6 +60,7 @@ async fn migrations_apply_cleanly() {
         "subscriptions",
         "task_usage_reports",
         "tasks",
+        "thread_grants",
         "threads",
         "unread_deliveries",
     ] {
@@ -251,4 +252,41 @@ async fn outbox_unpublished_rows_are_queryable() {
             .await
             .expect("count after publish");
     assert_eq!(still_pending.0, 0);
+}
+
+#[tokio::test]
+async fn thread_grants_require_agent_and_thread() {
+    let Some(pool) = pool_from_env().await else {
+        eprintln!("skipping thread_grants_require_agent_and_thread: DATABASE_URL is not set");
+        return;
+    };
+
+    let agent_id = unique_agent_id("agent-grants");
+    insert_agent(&pool, &agent_id).await;
+    let thread_id = insert_thread(&pool, &agent_id).await;
+
+    sqlx::query("INSERT INTO thread_grants (agent_id, thread_id) VALUES ($1, $2)")
+        .bind(&agent_id)
+        .bind(thread_id)
+        .execute(&pool)
+        .await
+        .expect("valid grant");
+
+    let duplicate = sqlx::query("INSERT INTO thread_grants (agent_id, thread_id) VALUES ($1, $2)")
+        .bind(&agent_id)
+        .bind(thread_id)
+        .execute(&pool)
+        .await;
+    assert!(duplicate.is_err(), "duplicate grant must be rejected");
+
+    let missing_thread =
+        sqlx::query("INSERT INTO thread_grants (agent_id, thread_id) VALUES ($1, $2)")
+            .bind(&agent_id)
+            .bind(Uuid::new_v4())
+            .execute(&pool)
+            .await;
+    assert!(
+        missing_thread.is_err(),
+        "grant without a thread must be rejected"
+    );
 }
