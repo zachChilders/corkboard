@@ -1,7 +1,8 @@
 //! Task claims, heartbeats, completion, and failure.
 //!
-//! Owns `claim_task`, `heartbeat`, `complete_task`, and `fail_task`. The board
-//! API calls into this crate rather than issuing claim SQL itself.
+//! Owns `claim_task`, `heartbeat`, `record_usage`, `complete_task`, and
+//! `fail_task`. The board API calls into this crate rather than issuing claim
+//! SQL itself.
 //!
 //! `claim_task` can target a specific task id or pick the next open task,
 //! optionally filtered by thread. Both paths use `SELECT ... FOR UPDATE SKIP
@@ -49,7 +50,7 @@ impl ClaimTarget {
     }
 }
 
-/// Inputs for a heartbeat, complete, or fail call.
+/// Inputs for a heartbeat, usage, complete, or fail call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClaimGuard {
     pub task_id: TaskId,
@@ -81,6 +82,23 @@ pub async fn heartbeat(
     lease_seconds: Option<i64>,
 ) -> Result<Task, TaskError> {
     store::heartbeat(pool, agent_id, guard, lease_seconds).await
+}
+
+/// Record tokens spent on a claimed task.
+///
+/// The update matches `id`, `status = 'claimed'`, `claimed_by`, and
+/// `claim_version`. `tokens` is added to `tokens_spent`. When `token_budget`
+/// is set and the new total exceeds it, the task is marked `failed` with
+/// reason [`corkboard_core::TOKEN_BUDGET_EXCEEDED_REASON`]. A null budget
+/// records usage and leaves the claim in place. Zero updated rows is
+/// [`TaskError::LostClaim`].
+pub async fn record_usage(
+    pool: &PgPool,
+    agent_id: &str,
+    guard: ClaimGuard,
+    tokens: i32,
+) -> Result<Task, TaskError> {
+    store::record_usage(pool, agent_id, guard, tokens).await
 }
 
 /// Mark a claimed task done.
