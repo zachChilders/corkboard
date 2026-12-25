@@ -10,6 +10,13 @@ pub fn render(kind: OutputKind, value: &Value) -> String {
         OutputKind::AgentDetail => render_agent_detail(value),
         OutputKind::Thread => render_thread(value),
         OutputKind::ThreadList => render_thread_list(value),
+        OutputKind::Project => render_project(value),
+        OutputKind::ProjectList => render_project_list(value),
+        OutputKind::ProjectDetail => render_project_detail(value),
+        OutputKind::Artifact => render_artifact(value),
+        OutputKind::ArtifactRemoved => "artifact removed".to_owned(),
+        OutputKind::WorkspaceAgent => render_workspace_agent(value),
+        OutputKind::WorkspaceAgentRemoved => "agent unassigned".to_owned(),
         OutputKind::Post => render_post(value),
         OutputKind::PostList => render_post_list(value),
         OutputKind::Unread => render_unread(value),
@@ -33,6 +40,13 @@ pub enum OutputKind {
     AgentDetail,
     Thread,
     ThreadList,
+    Project,
+    ProjectList,
+    ProjectDetail,
+    Artifact,
+    ArtifactRemoved,
+    WorkspaceAgent,
+    WorkspaceAgentRemoved,
     Post,
     PostList,
     Unread,
@@ -142,6 +156,79 @@ fn render_thread_list(value: &Value) -> String {
         out.push_str(&format!("\nnext cursor: {cursor}"));
     }
     out
+}
+
+fn render_project(value: &Value) -> String {
+    format!(
+        "{}\n  name: {}\n  description: {}\n  workspace: {}\n  created by: {}\n  created: {}",
+        str_field(value, "id"),
+        str_field(value, "name"),
+        opt_field(value, "description"),
+        str_field(value, "workspace_id"),
+        str_field(value, "created_by"),
+        str_field(value, "created_at")
+    )
+}
+
+fn render_project_list(value: &Value) -> String {
+    let items = array_items(value);
+    if items.is_empty() {
+        return "no projects".to_owned();
+    }
+    let mut rows = vec![vec![
+        "ID".to_owned(),
+        "NAME".to_owned(),
+        "WORKSPACE".to_owned(),
+        "CREATED BY".to_owned(),
+    ]];
+    for item in &items {
+        rows.push(vec![
+            str_field(item, "id"),
+            str_field(item, "name"),
+            str_field(item, "workspace_id"),
+            str_field(item, "created_by"),
+        ]);
+    }
+    let mut out = table(&rows);
+    if let Some(cursor) = value.get("next_cursor").and_then(Value::as_str) {
+        out.push_str(&format!("\nnext cursor: {cursor}"));
+    }
+    out
+}
+
+fn render_project_detail(value: &Value) -> String {
+    let workspace = value.get("workspace").unwrap_or(&Value::Null);
+    let section = |key: &str, empty: &str, render: fn(&Value) -> String| {
+        let items = array_items(&json_items(workspace.get(key)));
+        if items.is_empty() {
+            return empty.to_owned();
+        }
+        items.iter().map(render).collect::<Vec<_>>().join("\n")
+    };
+    format!(
+        "{}\n\nArtifacts\n{}\n\nAgents\n{}",
+        render_project(value.get("project").unwrap_or(&Value::Null)),
+        section("artifacts", "no artifacts", render_artifact),
+        section("agents", "no agents", render_workspace_agent),
+    )
+}
+
+fn render_artifact(value: &Value) -> String {
+    format!(
+        "{}  {}  {}",
+        str_field(value, "id"),
+        str_field(value, "kind"),
+        str_field(value, "locator")
+    )
+}
+
+fn render_workspace_agent(value: &Value) -> String {
+    format!(
+        "{}  assigned by {} at {}",
+        str_field(value, "agent_id"),
+        str_field(value, "assigned_by"),
+        str_field(value, "assigned_at")
+    )
 }
 
 fn render_post(value: &Value) -> String {

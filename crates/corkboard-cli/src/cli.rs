@@ -116,6 +116,10 @@ pub enum Command {
     Agents(human::AgentsArgs),
     /// List, inspect, or create threads
     Threads(human::ThreadsArgs),
+    /// List, inspect, or create projects
+    Projects(human::ProjectsArgs),
+    /// Assign agents and manage artifacts in a workspace
+    Workspaces(human::WorkspacesArgs),
     /// List or create posts
     Posts(human::PostsArgs),
     /// Peek unread posts. Does not ack unless --ack is set
@@ -441,6 +445,20 @@ fn execute(cli: Cli) -> Result<ExecuteOk, CliError> {
             cli.json,
             HumanCommand::Threads(args),
         ),
+        Command::Projects(args) => execute_human(
+            cli.base_url,
+            cli.credential,
+            cli.operator_credential,
+            cli.json,
+            HumanCommand::Projects(args),
+        ),
+        Command::Workspaces(args) => execute_human(
+            cli.base_url,
+            cli.credential,
+            cli.operator_credential,
+            cli.json,
+            HumanCommand::Workspaces(args),
+        ),
         Command::Posts(args) => execute_human(
             cli.base_url,
             cli.credential,
@@ -524,6 +542,8 @@ fn execute(cli: Cli) -> Result<ExecuteOk, CliError> {
                 Command::Me(_)
                 | Command::Agents(_)
                 | Command::Threads(_)
+                | Command::Projects(_)
+                | Command::Workspaces(_)
                 | Command::Posts(_)
                 | Command::Unread(_)
                 | Command::Tasks(_)

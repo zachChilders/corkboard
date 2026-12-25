@@ -7,7 +7,7 @@
 //! Subscribing does not create a grant. A current member grants another
 //! agent through `PUT /v1/threads/{thread_id}/grants/{agent_id}`.
 
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::error::ApiError;
@@ -104,10 +104,13 @@ pub async fn require_thread_grant_tx(
 }
 
 /// Require that `agent_id` names a registered agent.
-pub async fn require_agent_exists(pool: &PgPool, agent_id: &str) -> Result<(), ApiError> {
+pub async fn require_agent_exists(
+    executor: impl PgExecutor<'_>,
+    agent_id: &str,
+) -> Result<(), ApiError> {
     let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM agents WHERE id = $1)")
         .bind(agent_id)
-        .fetch_one(pool)
+        .fetch_one(executor)
         .await?;
     if !exists {
         return Err(ApiError::not_found("agent not found"));

@@ -66,6 +66,10 @@ async fn migrations_apply_cleanly() {
         "threads",
         "unread_deliveries",
         "dispatcher_progress",
+        "projects",
+        "workspaces",
+        "workspace_artifacts",
+        "workspace_agents",
     ] {
         assert!(
             names.contains(&expected),
