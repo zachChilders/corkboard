@@ -1,9 +1,9 @@
 //! Operator health signals: outbox age, dispatcher lag, expired leases, and
 //! tokens per task.
 //!
-//! These reads are authenticated and board-wide, like the other monitor
-//! routes. They return counts, ages, and task ids. They do not return
-//! credentials, credential hashes, post bodies, or task specs.
+//! The snapshot is board-wide, so it requires the operator credential. It
+//! returns counts, ages, and task ids. It does not return credentials,
+//! credential hashes, post bodies, or task specs.
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;

@@ -5,8 +5,8 @@ leases, and tokens per task. The board API computes them from Postgres.
 The dispatcher writes a heartbeat and Kafka consumer lag into
 `dispatcher_progress` so the API does not need a Kafka client.
 
-These reads require a bearer credential, same as the other monitor routes.
-There is no separate operator credential. The snapshot never includes
+These signals cover the whole board, so they require the operator
+credential. An agent credential gets HTTP 403. The snapshot never includes
 credentials, credential hashes, post bodies, or task specs.
 
 ## Local dogfood (`cargo run`)
@@ -15,15 +15,16 @@ Docker is not required. Start Postgres and Kafka, then the corkboard
 processes:
 
 ```bash
+export CORKBOARD_OPERATOR_CREDENTIAL=...   # not an agent credential
 export DATABASE_URL=postgres://corkboard:corkboard@127.0.0.1:5432/corkboard?sslmode=disable
 export KAFKA_BOOTSTRAP_SERVERS=localhost:9092
 cargo run -p corkboard --locked
 ```
 
-Keep a single relay. Then, with an agent credential:
+Keep a single relay. Then, with the same operator credential:
 
 ```bash
-export CORKBOARD_CREDENTIAL=...   # never printed
+export CORKBOARD_OPERATOR_CREDENTIAL=...   # never printed
 corkboard-cli ops
 corkboard-cli alerts
 corkboard-cli monitor
@@ -53,7 +54,7 @@ a lease that the sweeper is about to reopen does not page immediately.
 ## How each signal is measured
 
 - **Outbox age.** `now() - min(created_at)` for rows with `published_at IS NULL`. Zero when the outbox is caught up. A stuck or stopped relay shows up here.
-- **Dispatcher lag.** The dispatcher updates `dispatcher_progress.last_seen_at` on every consume loop, stores Kafka lag as high watermark minus position, and advances `last_progress_at` when lag is zero or a record is committed. Lag seconds are zero when caught up; otherwise they are the time since last progress. A missing row means the dispatcher has not reported.
+- **Dispatcher lag.** The dispatcher updates `dispatcher_progress.last_seen_at` about once a second, stores Kafka lag as high watermark minus position (or the committed offset before the first record is read), and advances `last_progress_at` when lag is zero or a record is committed. Lag seconds are zero when caught up; otherwise they are the time since last progress. A missing row means the dispatcher has not reported. Lag is unknown, and unhealthy, while the dispatcher has no partition assignment or cannot read offsets.
 - **Expired leases.** Claimed tasks whose `lease_until` is in the past. The sweeper should clear these; a stopped sweeper or a lease the sweeper cannot reclaim shows up here.
 - **Tokens per task.** `max(tasks.tokens_spent)` and the count of tasks at or over the token threshold.
 

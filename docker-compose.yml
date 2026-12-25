@@ -83,6 +83,8 @@ services:
     environment:
       DATABASE_URL: postgres://corkboard:corkboard@postgres:5432/corkboard?sslmode=disable
       CORKBOARD_BIND: 0.0.0.0:8080
+      # Unset disables board-wide monitor reads and `GET /v1/ops`.
+      CORKBOARD_OPERATOR_CREDENTIAL: ${CORKBOARD_OPERATOR_CREDENTIAL:-}
       CORKBOARD_ALERT_OUTBOX_AGE_SECS: "30"
       CORKBOARD_ALERT_DISPATCHER_LAG_SECS: "30"
       CORKBOARD_ALERT_DISPATCHER_HEARTBEAT_SECS: "15"

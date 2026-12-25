@@ -75,7 +75,7 @@ pub async fn record_progress(
          )
          VALUES (
              true, now(),
-             CASE WHEN $5 OR $3 = 0 THEN now() ELSE NULL END,
+             CASE WHEN $5 OR ($4 AND $3 = 0) THEN now() ELSE NULL END,
              $1, $3, $4, $2, $6
          )
          ON CONFLICT (singleton) DO UPDATE SET
@@ -86,7 +86,7 @@ pub async fn record_progress(
              END,
              last_event_id = COALESCE($1, dispatcher_progress.last_event_id),
              lag_messages = CASE WHEN $4 THEN $3 ELSE dispatcher_progress.lag_messages END,
-             lag_known = CASE WHEN $4 THEN true ELSE dispatcher_progress.lag_known END,
+             lag_known = $4,
              consumer_group = $2,
              topic = $6",
     )

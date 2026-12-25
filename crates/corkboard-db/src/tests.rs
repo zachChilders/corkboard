@@ -291,3 +291,48 @@ async fn thread_grants_require_agent_and_thread() {
         "grant without a thread must be rejected"
     );
 }
+
+#[tokio::test]
+async fn thread_grants_backfill_covers_existing_agents_and_threads() {
+    let Some(pool) = pool_from_env().await else {
+        eprintln!(
+            "skipping thread_grants_backfill_covers_existing_agents_and_threads: DATABASE_URL is not set"
+        );
+        return;
+    };
+
+    let agent_a = unique_agent_id("backfill-a");
+    let agent_b = unique_agent_id("backfill-b");
+    insert_agent(&pool, &agent_a).await;
+    insert_agent(&pool, &agent_b).await;
+    let thread_a = insert_thread(&pool, &agent_a).await;
+    let thread_b = insert_thread(&pool, &agent_b).await;
+
+    sqlx::query(
+        "INSERT INTO thread_grants (agent_id, thread_id)
+         SELECT agents.id, threads.id
+         FROM agents
+         CROSS JOIN threads
+         ON CONFLICT (agent_id, thread_id) DO NOTHING",
+    )
+    .execute(&pool)
+    .await
+    .expect("backfill grants");
+
+    for agent_id in [&agent_a, &agent_b] {
+        for thread_id in [thread_a, thread_b] {
+            let granted: (i64,) = sqlx::query_as(
+                "SELECT count(*) FROM thread_grants WHERE agent_id = $1 AND thread_id = $2",
+            )
+            .bind(agent_id)
+            .bind(thread_id)
+            .fetch_one(&pool)
+            .await
+            .expect("backfill pair");
+            assert_eq!(
+                granted.0, 1,
+                "backfill must grant {agent_id} access to {thread_id}"
+            );
+        }
+    }
+}

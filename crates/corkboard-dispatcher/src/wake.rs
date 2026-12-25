@@ -1,4 +1,6 @@
-//! Wake adapters that start a Grok Bot run.
+//! Wake adapters that start an agent run.
+//!
+//! Local agents are started as processes; see [`CommandWakeAdapter`].
 //!
 //! Grok Bots are woken by messages, not Kubernetes Jobs. The documented way
 //! to start a run from another service is a routine webhook: POST to the
@@ -7,8 +9,8 @@
 //! <https://docs.grok.com/grok-bot/routine-triggers>.
 //!
 //! Each Bot routine has its own URL and key. The operator must supply those
-//! values; this crate does not invent credentials. When no webhook map is
-//! configured, [`LoggingWakeAdapter`] records the intent to wake.
+//! values; this crate does not invent credentials. When neither webhooks nor
+//! commands are configured, [`LoggingWakeAdapter`] records the intent to wake.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -17,7 +19,8 @@ use std::sync::{Arc, Mutex};
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::config::AgentWebhook;
+use crate::command::CommandWakeAdapter;
+use crate::config::{AgentCommand, AgentWebhook};
 use crate::error::DispatchError;
 
 /// One wakeup for a subscribed agent after a batch window.
@@ -31,14 +34,14 @@ pub struct WakeRequest {
     pub event_ids: Vec<Uuid>,
 }
 
-/// Starts a run for one agent. Production uses a webhook or logger; tests record.
+/// Starts a run for one agent. Production uses a command, webhook, or logger; tests record.
 pub trait WakeAdapter: Send + Sync {
     /// Wake `request.agent_id`. Returning `Ok` means the adapter accepted the wakeup.
     fn wake(&self, request: &WakeRequest)
     -> impl Future<Output = Result<(), DispatchError>> + Send;
 }
 
-/// Writes wakeups to stderr. Used when no Grok Bot webhook map is configured.
+/// Writes wakeups to stderr. Used when no wake target is configured.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LoggingWakeAdapter;
 
@@ -122,7 +125,7 @@ impl WakeAdapter for WebhookWakeAdapter {
     async fn wake(&self, request: &WakeRequest) -> Result<(), DispatchError> {
         let Some(hook) = self.hooks.get(&request.agent_id) else {
             return Err(DispatchError::Wake(format!(
-                "no Grok Bot webhook configured for agent {}",
+                "no wake command or Grok Bot webhook configured for agent {}",
                 request.agent_id
             )));
         };
@@ -152,33 +155,46 @@ impl WakeAdapter for WebhookWakeAdapter {
     }
 }
 
-/// Choose the webhook adapter when a map is configured, otherwise log.
+/// Route wakeups to configured commands and webhooks, or log when there are none.
 pub fn wake_adapter_from_config(
     hooks: HashMap<String, AgentWebhook>,
+    commands: HashMap<String, AgentCommand>,
 ) -> Result<ConfiguredWakeAdapter, DispatchError> {
-    if hooks.is_empty() {
+    if hooks.is_empty() && commands.is_empty() {
         Ok(ConfiguredWakeAdapter::Log(LoggingWakeAdapter))
     } else {
-        Ok(ConfiguredWakeAdapter::Webhook(WebhookWakeAdapter::new(
-            hooks,
-        )?))
+        Ok(ConfiguredWakeAdapter::Routed {
+            webhook: WebhookWakeAdapter::new(hooks)?,
+            command: CommandWakeAdapter::new(commands),
+        })
     }
 }
 
 /// Wake adapter selected from process configuration.
 #[derive(Clone)]
 pub enum ConfiguredWakeAdapter {
-    /// Log wakeups when no webhook map is configured.
+    /// Log wakeups when no wake target is configured.
     Log(LoggingWakeAdapter),
-    /// POST to per-agent Grok Bot routine webhooks.
-    Webhook(WebhookWakeAdapter),
+    /// Run the agent's local command, otherwise POST to its webhook.
+    Routed {
+        /// Agents woken through a Grok Bot routine webhook.
+        webhook: WebhookWakeAdapter,
+        /// Agents woken as local processes.
+        command: CommandWakeAdapter,
+    },
 }
 
 impl WakeAdapter for ConfiguredWakeAdapter {
     async fn wake(&self, request: &WakeRequest) -> Result<(), DispatchError> {
         match self {
             Self::Log(adapter) => adapter.wake(request).await,
-            Self::Webhook(adapter) => adapter.wake(request).await,
+            Self::Routed { webhook, command } => {
+                if command.handles(&request.agent_id) {
+                    command.wake(request).await
+                } else {
+                    webhook.wake(request).await
+                }
+            }
         }
     }
 }

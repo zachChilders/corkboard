@@ -77,6 +77,7 @@ enum Pane {
 struct App {
     snapshot: Value,
     ops: Option<Value>,
+    ops_forbidden: bool,
     detail: Option<Value>,
     selected: usize,
     table: TableState,
@@ -93,6 +94,7 @@ impl App {
         Self {
             snapshot: Value::Null,
             ops: None,
+            ops_forbidden: false,
             detail: None,
             selected: 0,
             table,
@@ -140,10 +142,16 @@ impl App {
         }
 
         match client.get("/v1/ops", &[]) {
-            Ok(ops) => self.ops = Some(ops),
+            Ok(ops) => {
+                self.ops = Some(ops);
+                self.ops_forbidden = false;
+            }
             Err(err) => {
                 self.ops = None;
-                if self.error.is_none() {
+                // An agent credential may use the monitor but not the
+                // operator signals; the header says so instead of an error.
+                self.ops_forbidden = err.body.http_status == Some(403);
+                if !self.ops_forbidden && self.error.is_none() {
                     self.error = Some(err.body.message);
                 }
             }
@@ -317,7 +325,11 @@ fn header(app: &App) -> Paragraph<'_> {
         num(&tasks, "done"),
         num(&tasks, "failed")
     );
-    let ops_line = ops_header(app.ops.as_ref());
+    let ops_line = if app.ops_forbidden {
+        "ops unavailable: operator credential required".to_owned()
+    } else {
+        ops_header(app.ops.as_ref())
+    };
     Paragraph::new(format!("{swarm}\n{ops_line}"))
         .block(Block::default().borders(Borders::ALL).title("monitor"))
 }

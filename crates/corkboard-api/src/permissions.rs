@@ -3,6 +3,9 @@
 //! A caller may read or act on a thread only when `thread_grants` contains
 //! that agent and thread. Missing threads stay 404. An existing thread
 //! without a grant is 403 `forbidden`.
+//!
+//! Subscribing does not create a grant. A current member grants another
+//! agent through `PUT /v1/threads/{thread_id}/grants/{agent_id}`.
 
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
@@ -52,6 +55,14 @@ pub async fn require_thread_grant(
         return Err(ApiError::not_found("thread not found"));
     }
 
+    require_existing_grant(pool, agent_id, thread_id).await
+}
+
+async fn require_existing_grant(
+    pool: &PgPool,
+    agent_id: &str,
+    thread_id: Uuid,
+) -> Result<(), ApiError> {
     let granted: bool = sqlx::query_scalar(
         "SELECT EXISTS(
              SELECT 1 FROM thread_grants WHERE agent_id = $1 AND thread_id = $2
@@ -88,6 +99,18 @@ pub async fn require_thread_grant_tx(
         return Err(ApiError::forbidden(
             "caller is not granted access to this thread",
         ));
+    }
+    Ok(())
+}
+
+/// Require that `agent_id` names a registered agent.
+pub async fn require_agent_exists(pool: &PgPool, agent_id: &str) -> Result<(), ApiError> {
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM agents WHERE id = $1)")
+        .bind(agent_id)
+        .fetch_one(pool)
+        .await?;
+    if !exists {
+        return Err(ApiError::not_found("agent not found"));
     }
     Ok(())
 }

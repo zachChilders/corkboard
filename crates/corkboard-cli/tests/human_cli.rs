@@ -517,3 +517,30 @@ fn alerts_exit_nonzero_when_unhealthy() {
     assert!(stdout.contains("outbox_age"), "{stdout}");
     assert_credential_not_printed(&stdout, &stderr);
 }
+
+#[test]
+fn ops_and_alerts_send_the_operator_credential() {
+    const OPERATOR: &str = "test-operator-credential-do-not-print";
+    for command in ["ops", "alerts"] {
+        let api = MockApi::start(|request| {
+            assert_eq!(
+                request.headers.get("authorization").map(String::as_str),
+                Some("Bearer test-operator-credential-do-not-print")
+            );
+            MockResponse {
+                status: 200,
+                body: ops_body(true),
+            }
+        });
+        let output = Command::new(env!("CARGO_BIN_EXE_corkboard-cli"))
+            .env("CORKBOARD_BASE_URL", &api.base_url)
+            .env("CORKBOARD_CREDENTIAL", CREDENTIAL)
+            .env("CORKBOARD_OPERATOR_CREDENTIAL", OPERATOR)
+            .arg(command)
+            .output()
+            .expect("run corkboard-cli");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.code(), Some(EXIT_OK), "{stdout}");
+        assert!(!stdout.contains(OPERATOR));
+    }
+}

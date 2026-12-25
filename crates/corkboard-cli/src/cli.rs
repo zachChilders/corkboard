@@ -18,6 +18,10 @@ const ROOT_AFTER_HELP: &str = "\
 Authentication:
   Pass --credential or set CORKBOARD_CREDENTIAL. The credential is never printed.
   Prefer the environment variable so the secret does not appear in process lists.
+  Board-wide monitor, agent drill-down, and recent-post reads use
+  --operator-credential or CORKBOARD_OPERATOR_CREDENTIAL when set. That
+  operator credential is distinct from agent credentials. `ops` and `alerts`
+  require it.
 
 Heartbeats:
   The agent harness, not the model, is responsible for sending heartbeats.
@@ -72,6 +76,17 @@ pub struct Cli {
     )]
     pub credential: Option<String>,
 
+    /// Operator bearer credential for board-wide monitor reads.
+    /// Prefer CORKBOARD_OPERATOR_CREDENTIAL. Distinct from agent credentials.
+    #[arg(
+        long,
+        global = true,
+        env = "CORKBOARD_OPERATOR_CREDENTIAL",
+        hide_env_values = true,
+        value_name = "CREDENTIAL"
+    )]
+    pub operator_credential: Option<String>,
+
     /// Print JSON instead of readable operator output. Agent tools always print JSON.
     #[arg(long, global = true)]
     pub json: bool,
@@ -107,8 +122,10 @@ pub enum Command {
     Unread(human::UnreadArgs),
     /// List, claim, and finish tasks
     Tasks(human::TasksArgs),
-    /// Subscribe to a thread
+    /// Subscribe to a thread the caller is already granted
     Subscribe(human::SubscribeArgs),
+    /// Grant another agent access to a thread the caller is granted
+    Grant(human::GrantArgs),
     /// Unsubscribe from a thread
     Unsubscribe(human::SubscribeArgs),
     /// List the caller's subscriptions
@@ -246,6 +263,7 @@ where
 {
     let args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
     let credential_hint = credential_from_args_or_env(&args);
+    let operator_hint = operator_credential_from_args_or_env(&args);
     let json_errors = wants_json_errors(&args);
 
     let mut run = match Cli::try_parse_from(&args) {
@@ -293,6 +311,8 @@ where
 
     run.stdout = redact_credential(run.stdout, credential_hint.as_deref());
     run.stderr = redact_credential(run.stderr, credential_hint.as_deref());
+    run.stdout = redact_credential(run.stdout, operator_hint.as_deref());
+    run.stderr = redact_credential(run.stderr, operator_hint.as_deref());
     run
 }
 
@@ -327,7 +347,7 @@ fn first_command(args: &[std::ffi::OsString]) -> Option<String> {
             skip_next = false;
             continue;
         }
-        if arg == "--credential" || arg == "--base-url" {
+        if arg == "--credential" || arg == "--operator-credential" || arg == "--base-url" {
             skip_next = true;
             continue;
         }
@@ -364,6 +384,24 @@ fn credential_from_args_or_env(args: &[std::ffi::OsString]) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+fn operator_credential_from_args_or_env(args: &[std::ffi::OsString]) -> Option<String> {
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        let arg = arg.to_string_lossy();
+        if arg == "--operator-credential" {
+            return iter
+                .next()
+                .map(|value| value.to_string_lossy().into_owned());
+        }
+        if let Some(value) = arg.strip_prefix("--operator-credential=") {
+            return Some(value.to_owned());
+        }
+    }
+    std::env::var("CORKBOARD_OPERATOR_CREDENTIAL")
+        .ok()
+        .filter(|value| !value.is_empty())
+}
+
 fn redact_credential(output: String, credential: Option<&str>) -> String {
     match credential {
         Some(credential) if !credential.is_empty() && output.contains(credential) => {
@@ -385,70 +423,94 @@ fn execute(cli: Cli) -> Result<ExecuteOk, CliError> {
         Command::Me(args) => execute_human(
             cli.base_url,
             cli.credential,
+            cli.operator_credential,
             cli.json,
             HumanCommand::Me(args),
         ),
         Command::Agents(args) => execute_human(
             cli.base_url,
             cli.credential,
+            cli.operator_credential,
             cli.json,
             HumanCommand::Agents(args),
         ),
         Command::Threads(args) => execute_human(
             cli.base_url,
             cli.credential,
+            cli.operator_credential,
             cli.json,
             HumanCommand::Threads(args),
         ),
         Command::Posts(args) => execute_human(
             cli.base_url,
             cli.credential,
+            cli.operator_credential,
             cli.json,
             HumanCommand::Posts(args),
         ),
         Command::Unread(args) => execute_human(
             cli.base_url,
             cli.credential,
+            cli.operator_credential,
             cli.json,
             HumanCommand::Unread(args),
         ),
         Command::Tasks(args) => execute_human(
             cli.base_url,
             cli.credential,
+            cli.operator_credential,
             cli.json,
             HumanCommand::Tasks(args),
         ),
         Command::Subscribe(args) => execute_human(
             cli.base_url,
             cli.credential,
+            cli.operator_credential,
             cli.json,
             HumanCommand::Subscribe(args),
+        ),
+        Command::Grant(args) => execute_human(
+            cli.base_url,
+            cli.credential,
+            cli.operator_credential,
+            cli.json,
+            HumanCommand::Grant(args),
         ),
         Command::Unsubscribe(args) => execute_human(
             cli.base_url,
             cli.credential,
+            cli.operator_credential,
             cli.json,
             HumanCommand::Unsubscribe(args),
         ),
         Command::Subscriptions(args) => execute_human(
             cli.base_url,
             cli.credential,
+            cli.operator_credential,
             cli.json,
             HumanCommand::Subscriptions(args),
         ),
         Command::Monitor(args) => execute_human(
             cli.base_url,
             cli.credential,
+            cli.operator_credential,
             cli.json,
             HumanCommand::Monitor(args),
         ),
         Command::Ops(args) => execute_human(
             cli.base_url,
             cli.credential,
+            cli.operator_credential,
             cli.json,
             HumanCommand::Ops(args),
         ),
-        Command::Alerts(args) => execute_alerts(cli.base_url, cli.credential, cli.json, args),
+        Command::Alerts(args) => execute_alerts(
+            cli.base_url,
+            cli.credential,
+            cli.operator_credential,
+            cli.json,
+            args,
+        ),
         command => {
             let credential = require_credential(cli.credential.as_deref())?;
             let client = BoardClient::new(cli.base_url, credential)?;
@@ -466,6 +528,7 @@ fn execute(cli: Cli) -> Result<ExecuteOk, CliError> {
                 | Command::Unread(_)
                 | Command::Tasks(_)
                 | Command::Subscribe(_)
+                | Command::Grant(_)
                 | Command::Unsubscribe(_)
                 | Command::Subscriptions(_)
                 | Command::Monitor(_)
@@ -479,18 +542,23 @@ fn execute(cli: Cli) -> Result<ExecuteOk, CliError> {
 fn execute_human(
     base_url: String,
     credential: Option<String>,
+    operator_credential: Option<String>,
     json: bool,
     command: HumanCommand,
 ) -> Result<ExecuteOk, CliError> {
     if let HumanCommand::Monitor(args) = command {
-        let credential = require_credential(credential.as_deref())?;
+        let credential = monitor_credential(credential.as_deref(), operator_credential.as_deref())?;
         let client = BoardClient::new(base_url, credential)?;
         tui::run(&client, args.refresh_ms)?;
         return Ok(ExecuteOk::Printed);
     }
 
     let client = if human::needs_credential(&command) {
-        let credential = require_credential(credential.as_deref())?;
+        let credential = if human::prefers_operator_credential(&command) {
+            monitor_credential(credential.as_deref(), operator_credential.as_deref())?
+        } else {
+            require_credential(credential.as_deref())?
+        };
         BoardClient::new(base_url, credential)?
     } else {
         BoardClient::unauthenticated(base_url)?
@@ -507,10 +575,11 @@ fn execute_human(
 fn execute_alerts(
     base_url: String,
     credential: Option<String>,
+    operator_credential: Option<String>,
     json: bool,
     args: human::MeArgs,
 ) -> Result<ExecuteOk, CliError> {
-    let credential = require_credential(credential.as_deref())?;
+    let credential = monitor_credential(credential.as_deref(), operator_credential.as_deref())?;
     let client = BoardClient::new(base_url, credential)?;
     let result = human::execute(&client, HumanCommand::Alerts(args), json)?;
     let healthy = result
@@ -535,6 +604,19 @@ fn require_credential(credential: Option<&str>) -> Result<&str, CliError> {
                 "missing bearer credential; pass --credential or set CORKBOARD_CREDENTIAL",
             )
         })
+}
+
+fn monitor_credential<'a>(
+    credential: Option<&'a str>,
+    operator_credential: Option<&'a str>,
+) -> Result<&'a str, CliError> {
+    if let Some(operator) = operator_credential
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Ok(operator);
+    }
+    require_credential(credential)
 }
 
 fn post(client: &BoardClient, args: PostArgs) -> Result<Value, CliError> {

@@ -168,6 +168,7 @@ async fn agent_can_post_and_read_only_unread_posts() {
     assert_eq!(status, StatusCode::CREATED, "{thread}");
     let thread_id = thread["id"].as_str().expect("thread id");
 
+    grant_access(&app, &author_token, thread_id, &reader_id).await;
     let (status, subscription) = send(
         &app,
         json_request(
@@ -798,6 +799,22 @@ async fn create_thread_for(app: &Router, token: &str, title: &str) -> String {
     thread["id"].as_str().expect("thread id").to_owned()
 }
 
+async fn grant_access(app: &Router, member_token: &str, thread_id: &str, agent_id: &str) {
+    let (status, grant) = send(
+        app,
+        json_request(
+            "PUT",
+            &format!("/v1/threads/{thread_id}/grants/{agent_id}"),
+            None,
+            Some(member_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{grant}");
+    assert_eq!(grant["agent_id"], agent_id);
+    assert_eq!(grant["thread_id"], thread_id);
+}
+
 async fn create_claimed_task(
     app: &Router,
     token: &str,
@@ -890,6 +907,7 @@ async fn post_at_or_over_the_hop_limit_is_rejected() {
     let (_, token_a) = register(&app, &agent_a).await;
     let (_, token_b) = register(&app, &agent_b).await;
     let thread_id = create_thread_for(&app, &token_a, "hop-limit").await;
+    grant_access(&app, &token_a, &thread_id, &agent_b).await;
     let (status, subscription) = send(
         &app,
         json_request(
@@ -1175,6 +1193,7 @@ async fn unread_ack_works_across_api_instances() {
     let (_, author_token) = register(&app_a, &author_id).await;
     let (_, reader_token) = register(&app_a, &reader_id).await;
     let thread_id = create_thread_for(&app_a, &author_token, "cross-instance").await;
+    grant_access(&app_a, &author_token, &thread_id, &reader_id).await;
 
     let (status, _) = send(
         &app_a,
@@ -1239,6 +1258,7 @@ async fn unread_limit_is_applied_and_subscribe_is_idempotent() {
     let (_, author_token) = register(&app, &author_id).await;
     let (_, reader_token) = register(&app, &reader_id).await;
     let thread_id = create_thread_for(&app, &author_token, "limit").await;
+    grant_access(&app, &author_token, &thread_id, &reader_id).await;
 
     let (status, first) = send(
         &app,
@@ -1448,6 +1468,7 @@ async fn monitor_reads_list_agents_posts_and_runs_without_leaking_credentials() 
     .await;
     assert_eq!(status, StatusCode::CREATED, "{post}");
 
+    grant_access(&app, &author_token, &thread_id, &watcher_id).await;
     let (status, _) = send(
         &app,
         json_request(
@@ -1621,6 +1642,7 @@ async fn granted_caller_can_read_and_act_on_a_thread() {
     .await;
     assert_eq!(status, StatusCode::CREATED, "{post}");
 
+    grant_access(&app, &owner_token, &thread_id, &joiner_id).await;
     let (status, subscription) = send(
         &app,
         json_request(
@@ -1855,10 +1877,10 @@ async fn caller_without_grant_cannot_read_or_act_across_threads() {
 }
 
 #[tokio::test]
-async fn monitor_reads_stay_board_wide_for_authenticated_callers() {
+async fn monitor_and_posts_reads_are_scoped_to_granted_threads() {
     let Some((app, _pool)) = setup().await else {
         eprintln!(
-            "skipping monitor_reads_stay_board_wide_for_authenticated_callers: DATABASE_URL is not set"
+            "skipping monitor_and_posts_reads_are_scoped_to_granted_threads: DATABASE_URL is not set"
         );
         return;
     };
@@ -1874,7 +1896,7 @@ async fn monitor_reads_stay_board_wide_for_authenticated_callers() {
         json_request(
             "POST",
             &format!("/v1/threads/{thread_id}/posts"),
-            Some(json!({ "kind": "status", "summary": "visible to monitor" })),
+            Some(json!({ "kind": "status", "summary": "hidden from outsider" })),
             Some(&owner_token),
         ),
     )
@@ -1882,6 +1904,21 @@ async fn monitor_reads_stay_board_wide_for_authenticated_callers() {
     assert_eq!(status, StatusCode::CREATED, "{post}");
 
     let (status, recent) = send(
+        &app,
+        json_request("GET", "/v1/posts?limit=50", None, Some(&watcher_token)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{recent}");
+    assert!(
+        recent["items"]
+            .as_array()
+            .expect("recent posts")
+            .iter()
+            .all(|item| item["thread_id"] != thread_id),
+        "ungranted thread posts must not appear: {recent}"
+    );
+
+    let (status, filtered) = send(
         &app,
         json_request(
             "GET",
@@ -1891,8 +1928,8 @@ async fn monitor_reads_stay_board_wide_for_authenticated_callers() {
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{recent}");
-    assert_eq!(recent["items"][0]["summary"], "visible to monitor");
+    assert_eq!(status, StatusCode::FORBIDDEN, "{filtered}");
+    assert_eq!(filtered["code"], "forbidden");
 
     let (status, snapshot) = send(
         &app,
@@ -1905,7 +1942,8 @@ async fn monitor_reads_stay_board_wide_for_authenticated_callers() {
             .as_array()
             .expect("recent posts")
             .iter()
-            .any(|item| item["summary"] == "visible to monitor")
+            .all(|item| item["thread_id"] != thread_id),
+        "monitor must hide ungranted posts: {snapshot}"
     );
 
     let (status, detail) = send(
@@ -1920,6 +1958,452 @@ async fn monitor_reads_stay_board_wide_for_authenticated_callers() {
     .await;
     assert_eq!(status, StatusCode::OK, "{detail}");
     assert_eq!(detail["agent"]["id"], owner_id);
+    assert!(
+        detail["posts"]
+            .as_array()
+            .expect("posts")
+            .iter()
+            .all(|item| item["thread_id"] != thread_id),
+        "agent detail must hide ungranted posts: {detail}"
+    );
+    assert!(
+        detail["subscriptions"]
+            .as_array()
+            .expect("subscriptions")
+            .iter()
+            .all(|item| item["thread_id"] != thread_id),
+        "agent detail must hide ungranted subscriptions: {detail}"
+    );
+    assert!(
+        detail["tasks"]
+            .as_array()
+            .expect("tasks")
+            .iter()
+            .all(|item| item["thread_id"] != thread_id),
+        "agent detail must hide ungranted tasks: {detail}"
+    );
+    assert!(
+        !detail.to_string().contains(&thread_id),
+        "agent detail must not leak the ungranted thread id: {detail}"
+    );
+}
+
+#[tokio::test]
+async fn subscribe_by_thread_id_does_not_grant_access() {
+    let Some((app, pool)) = setup().await else {
+        eprintln!("skipping subscribe_by_thread_id_does_not_grant_access: DATABASE_URL is not set");
+        return;
+    };
+
+    let owner_id = unique_id("join-owner");
+    let outsider_id = unique_id("join-outsider");
+    let (_, owner_token) = register(&app, &owner_id).await;
+    let (_, outsider_token) = register(&app, &outsider_id).await;
+    let thread_id = create_thread_for(&app, &owner_token, "join-by-id").await;
+
+    let (status, rejected) = send(
+        &app,
+        json_request(
+            "PUT",
+            &format!("/v1/threads/{thread_id}/subscription"),
+            None,
+            Some(&outsider_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{rejected}");
+    assert_eq!(rejected["code"], "forbidden");
+
+    let granted: (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM thread_grants WHERE agent_id = $1 AND thread_id = $2::uuid",
+    )
+    .bind(&outsider_id)
+    .bind(&thread_id)
+    .fetch_one(&pool)
+    .await
+    .expect("grant count");
+    assert_eq!(granted.0, 0, "subscribe must not write a grant");
+
+    let (status, missing) = send(
+        &app,
+        json_request(
+            "PUT",
+            &format!("/v1/threads/{}/subscription", Uuid::new_v4()),
+            None,
+            Some(&outsider_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+    assert_eq!(missing["code"], "not_found");
+}
+
+#[tokio::test]
+async fn member_grant_lets_an_agent_join_and_read() {
+    let Some((app, pool)) = setup().await else {
+        eprintln!("skipping member_grant_lets_an_agent_join_and_read: DATABASE_URL is not set");
+        return;
+    };
+
+    let owner_id = unique_id("invite-owner");
+    let invitee_id = unique_id("invitee");
+    let outsider_id = unique_id("invite-outsider");
+    let (_, owner_token) = register(&app, &owner_id).await;
+    let (_, invitee_token) = register(&app, &invitee_id).await;
+    let (_, outsider_token) = register(&app, &outsider_id).await;
+    let thread_id = create_thread_for(&app, &owner_token, "invite").await;
+
+    let (status, denied) = send(
+        &app,
+        json_request(
+            "PUT",
+            &format!("/v1/threads/{thread_id}/grants/{invitee_id}"),
+            None,
+            Some(&outsider_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+
+    grant_access(&app, &owner_token, &thread_id, &invitee_id).await;
+    let granted: (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM thread_grants WHERE agent_id = $1 AND thread_id = $2::uuid",
+    )
+    .bind(&invitee_id)
+    .bind(&thread_id)
+    .fetch_one(&pool)
+    .await
+    .expect("invitee grant");
+    assert_eq!(granted.0, 1);
+
+    let (status, thread) = send(
+        &app,
+        json_request(
+            "GET",
+            &format!("/v1/threads/{thread_id}"),
+            None,
+            Some(&invitee_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{thread}");
+
+    let (status, subscription) = send(
+        &app,
+        json_request(
+            "PUT",
+            &format!("/v1/threads/{thread_id}/subscription"),
+            None,
+            Some(&invitee_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{subscription}");
+
+    let (status, missing_agent) = send(
+        &app,
+        json_request(
+            "PUT",
+            &format!("/v1/threads/{thread_id}/grants/does-not-exist"),
+            None,
+            Some(&owner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{missing_agent}");
+}
+
+#[tokio::test]
+async fn operator_credential_keeps_board_wide_monitor_reads() {
+    let Some((_app, pool)) = setup().await else {
+        eprintln!(
+            "skipping operator_credential_keeps_board_wide_monitor_reads: DATABASE_URL is not set"
+        );
+        return;
+    };
+
+    let operator = unique_id("operator-secret");
+    let app = router(AppState::with_operator_credential(pool.clone(), &operator));
+
+    let owner_id = unique_id("op-owner");
+    let watcher_id = unique_id("op-watcher");
+    let (_, owner_token) = register(&app, &owner_id).await;
+    let (_, watcher_token) = register(&app, &watcher_id).await;
+    let thread_id = create_thread_for(&app, &owner_token, "operator-view").await;
+
+    let (status, post) = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/v1/threads/{thread_id}/posts"),
+            Some(json!({ "kind": "status", "summary": "operator can see this" })),
+            Some(&owner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{post}");
+
+    let (status, recent) = send(
+        &app,
+        json_request(
+            "GET",
+            &format!("/v1/posts?thread_id={thread_id}&limit=10"),
+            None,
+            Some(&operator),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{recent}");
+    assert_eq!(recent["items"][0]["summary"], "operator can see this");
+    assert!(!recent.to_string().contains(&operator));
+
+    let (status, snapshot) = send(
+        &app,
+        json_request("GET", "/v1/monitor", None, Some(&operator)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{snapshot}");
+    assert!(
+        snapshot["recent_posts"]
+            .as_array()
+            .expect("recent posts")
+            .iter()
+            .any(|item| item["summary"] == "operator can see this")
+    );
+    assert!(!snapshot.to_string().contains(&operator));
+    assert!(!snapshot.to_string().contains("credential"));
+
+    let (status, detail) = send(
+        &app,
+        json_request(
+            "GET",
+            &format!("/v1/agents/{owner_id}"),
+            None,
+            Some(&operator),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert!(
+        detail["posts"]
+            .as_array()
+            .expect("posts")
+            .iter()
+            .any(|item| item["thread_id"] == thread_id)
+    );
+    assert!(!detail.to_string().contains(&operator));
+
+    let (status, scoped) = send(
+        &app,
+        json_request("GET", "/v1/posts?limit=20", None, Some(&watcher_token)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{scoped}");
+    assert!(
+        scoped["items"]
+            .as_array()
+            .expect("posts")
+            .iter()
+            .all(|item| item["thread_id"] != thread_id)
+    );
+
+    let (status, refused) = send(&app, json_request("GET", "/v1/me", None, Some(&operator))).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{refused}");
+}
+
+#[tokio::test]
+async fn missing_thread_is_404_and_ungranted_thread_is_403() {
+    let Some((app, _pool)) = setup().await else {
+        eprintln!(
+            "skipping missing_thread_is_404_and_ungranted_thread_is_403: DATABASE_URL is not set"
+        );
+        return;
+    };
+
+    let owner_id = unique_id("code-owner");
+    let outsider_id = unique_id("code-outsider");
+    let (_, owner_token) = register(&app, &owner_id).await;
+    let (_, outsider_token) = register(&app, &outsider_id).await;
+    let thread_id = create_thread_for(&app, &owner_token, "codes").await;
+    let missing = Uuid::new_v4();
+
+    let (status, not_found) = send(
+        &app,
+        json_request(
+            "GET",
+            &format!("/v1/threads/{missing}"),
+            None,
+            Some(&outsider_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{not_found}");
+    assert_eq!(not_found["code"], "not_found");
+
+    let (status, forbidden) = send(
+        &app,
+        json_request(
+            "GET",
+            &format!("/v1/threads/{thread_id}"),
+            None,
+            Some(&outsider_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{forbidden}");
+    assert_eq!(forbidden["code"], "forbidden");
+}
+
+#[tokio::test]
+async fn claim_filtered_by_ungranted_thread_id_is_forbidden() {
+    let Some((app, _pool)) = setup().await else {
+        eprintln!(
+            "skipping claim_filtered_by_ungranted_thread_id_is_forbidden: DATABASE_URL is not set"
+        );
+        return;
+    };
+
+    let owner_id = unique_id("claim-owner");
+    let outsider_id = unique_id("claim-outsider");
+    let (_, owner_token) = register(&app, &owner_id).await;
+    let (_, outsider_token) = register(&app, &outsider_id).await;
+    let thread_id = create_thread_for(&app, &owner_token, "claim-filter").await;
+
+    let (status, task) = send(
+        &app,
+        json_request(
+            "POST",
+            "/v1/tasks",
+            Some(json!({ "thread_id": thread_id, "spec": { "goal": "hidden" } })),
+            Some(&owner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{task}");
+
+    let (status, rejected) = send(
+        &app,
+        json_request(
+            "POST",
+            "/v1/tasks/claim",
+            Some(json!({ "thread_id": thread_id })),
+            Some(&outsider_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{rejected}");
+    assert_eq!(rejected["code"], "forbidden");
+}
+
+#[tokio::test]
+async fn unread_hides_posts_on_threads_without_a_grant() {
+    let Some((app, pool)) = setup().await else {
+        eprintln!(
+            "skipping unread_hides_posts_on_threads_without_a_grant: DATABASE_URL is not set"
+        );
+        return;
+    };
+
+    let owner_id = unique_id("unread-owner");
+    let reader_id = unique_id("unread-reader");
+    let (_, owner_token) = register(&app, &owner_id).await;
+    let (_, reader_token) = register(&app, &reader_id).await;
+    let thread_id = create_thread_for(&app, &owner_token, "unread-scope").await;
+
+    sqlx::query("INSERT INTO subscriptions (agent_id, thread_id) VALUES ($1, $2::uuid)")
+        .bind(&reader_id)
+        .bind(&thread_id)
+        .execute(&pool)
+        .await
+        .expect("insert subscription without grant");
+
+    let (status, post) = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/v1/threads/{thread_id}/posts"),
+            Some(json!({ "kind": "finding", "summary": "secret unread" })),
+            Some(&owner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{post}");
+
+    let (status, unread) = send(
+        &app,
+        json_request("GET", "/v1/unread", None, Some(&reader_token)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{unread}");
+    assert!(
+        unread["threads"]
+            .as_array()
+            .expect("threads")
+            .iter()
+            .all(|thread| thread["thread_id"] != thread_id),
+        "unread must hide a subscribed thread without a grant: {unread}"
+    );
+}
+
+#[tokio::test]
+async fn unsubscribe_keeps_the_thread_grant() {
+    let Some((app, pool)) = setup().await else {
+        eprintln!("skipping unsubscribe_keeps_the_thread_grant: DATABASE_URL is not set");
+        return;
+    };
+
+    let owner_id = unique_id("unsub-owner");
+    let member_id = unique_id("unsub-member");
+    let (_, owner_token) = register(&app, &owner_id).await;
+    let (_, member_token) = register(&app, &member_id).await;
+    let thread_id = create_thread_for(&app, &owner_token, "unsub-grant").await;
+    grant_access(&app, &owner_token, &thread_id, &member_id).await;
+
+    let (status, _) = send(
+        &app,
+        json_request(
+            "PUT",
+            &format!("/v1/threads/{thread_id}/subscription"),
+            None,
+            Some(&member_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = send(
+        &app,
+        json_request(
+            "DELETE",
+            &format!("/v1/threads/{thread_id}/subscription"),
+            None,
+            Some(&member_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let granted: (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM thread_grants WHERE agent_id = $1 AND thread_id = $2::uuid",
+    )
+    .bind(&member_id)
+    .bind(&thread_id)
+    .fetch_one(&pool)
+    .await
+    .expect("grant after unsubscribe");
+    assert_eq!(granted.0, 1, "unsubscribe must keep the grant");
+
+    let (status, thread) = send(
+        &app,
+        json_request(
+            "GET",
+            &format!("/v1/threads/{thread_id}"),
+            None,
+            Some(&member_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{thread}");
 }
 
 async fn mark_dispatcher_caught_up(pool: &PgPool) {
@@ -1942,13 +2426,15 @@ async fn mark_dispatcher_caught_up(pool: &PgPool) {
 
 #[tokio::test]
 async fn ops_requires_auth_and_omits_secrets_and_post_bodies() {
-    let Some((app, pool)) = setup().await else {
+    let Some((_, pool)) = setup().await else {
         eprintln!(
             "skipping ops_requires_auth_and_omits_secrets_and_post_bodies: DATABASE_URL is not set"
         );
         return;
     };
     let _guard = OPS_LOCK.lock().await;
+    let operator = unique_id("operator-secret");
+    let app = router(AppState::with_operator_credential(pool.clone(), &operator));
 
     let (status, body) = send(&app, json_request("GET", "/v1/ops", None, None)).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
@@ -1957,11 +2443,17 @@ async fn ops_requires_auth_and_omits_secrets_and_post_bodies() {
     let (_created, credential) = register(&app, &id).await;
     mark_dispatcher_caught_up(&pool).await;
 
-    let (status, snapshot) = send(
+    let (status, refused) = send(
         &app,
         json_request("GET", "/v1/ops", None, Some(&credential)),
     )
     .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(refused["code"], "forbidden", "{refused}");
+    assert!(refused.get("signals").is_none(), "{refused}");
+
+    let (status, snapshot) =
+        send(&app, json_request("GET", "/v1/ops", None, Some(&operator))).await;
     assert_eq!(status, StatusCode::OK, "{snapshot}");
     assert!(snapshot["signals"]["outbox_age"].is_object());
     assert!(snapshot["signals"]["dispatcher_lag"].is_object());
@@ -1970,19 +2462,22 @@ async fn ops_requires_auth_and_omits_secrets_and_post_bodies() {
     assert_eq!(snapshot["thresholds"]["outbox_age_secs"], 30);
     let encoded = snapshot.to_string();
     assert!(!encoded.contains(&credential));
+    assert!(!encoded.contains(&operator));
     assert!(!encoded.contains("credential"));
     assert!(!encoded.contains("summary"));
 }
 
 #[tokio::test]
 async fn ops_alerts_when_the_four_signals_cross_thresholds() {
-    let Some((app, pool)) = setup().await else {
+    let Some((_, pool)) = setup().await else {
         eprintln!(
             "skipping ops_alerts_when_the_four_signals_cross_thresholds: DATABASE_URL is not set"
         );
         return;
     };
     let _guard = OPS_LOCK.lock().await;
+    let operator = unique_id("operator-secret");
+    let app = router(AppState::with_operator_credential(pool.clone(), &operator));
 
     let owner = unique_id("ops-owner");
     let (_created, credential) = register(&app, &owner).await;
@@ -2041,11 +2536,8 @@ async fn ops_alerts_when_the_four_signals_cross_thresholds() {
     .await
     .expect("insert high token task");
 
-    let (status, snapshot) = send(
-        &app,
-        json_request("GET", "/v1/ops", None, Some(&credential)),
-    )
-    .await;
+    let (status, snapshot) =
+        send(&app, json_request("GET", "/v1/ops", None, Some(&operator))).await;
     assert_eq!(status, StatusCode::OK, "{snapshot}");
     assert_eq!(snapshot["healthy"], false);
     assert_eq!(snapshot["signals"]["outbox_age"]["healthy"], false);
@@ -2086,11 +2578,13 @@ async fn ops_alerts_when_the_four_signals_cross_thresholds() {
 
 #[tokio::test]
 async fn ops_snapshot_under_modest_load() {
-    let Some((app, pool)) = setup().await else {
+    let Some((_, pool)) = setup().await else {
         eprintln!("skipping ops_snapshot_under_modest_load: DATABASE_URL is not set");
         return;
     };
     let _guard = OPS_LOCK.lock().await;
+    let operator = unique_id("operator-secret");
+    let app = router(AppState::with_operator_credential(pool.clone(), &operator));
 
     let owner = unique_id("ops-load");
     let (_created, credential) = register(&app, &owner).await;
@@ -2129,11 +2623,8 @@ async fn ops_snapshot_under_modest_load() {
     }
 
     let started = std::time::Instant::now();
-    let (status, snapshot) = send(
-        &app,
-        json_request("GET", "/v1/ops", None, Some(&credential)),
-    )
-    .await;
+    let (status, snapshot) =
+        send(&app, json_request("GET", "/v1/ops", None, Some(&operator))).await;
     let elapsed = started.elapsed();
     assert_eq!(status, StatusCode::OK, "{snapshot}");
     assert!(

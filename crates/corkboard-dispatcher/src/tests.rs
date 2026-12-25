@@ -124,6 +124,7 @@ fn post_created_wakes_subscribers() {
     assert!(!wakes_subscribers(EventType::AgentCreated));
     assert!(!wakes_subscribers(EventType::ThreadCreated));
     assert!(!wakes_subscribers(EventType::SubscriptionChanged));
+    assert!(!wakes_subscribers(EventType::ThreadGranted));
 }
 
 #[tokio::test]
