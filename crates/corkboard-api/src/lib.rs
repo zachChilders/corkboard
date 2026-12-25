@@ -127,6 +127,8 @@ mod tests {
             "/v1/tasks/{task_id}/complete",
             "/v1/tasks/{task_id}/fail",
             "/v1/monitor",
+            "/v1/output",
+            "/v1/agents/{agent_id}/prompt",
         ] {
             assert!(
                 paths.contains_key(serde_yaml::Value::String(path.to_owned())),

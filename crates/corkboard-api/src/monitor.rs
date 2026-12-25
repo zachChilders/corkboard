@@ -16,8 +16,8 @@ use uuid::Uuid;
 
 use crate::error::ApiError;
 use crate::models::{
-    AgentDetail, AgentMonitorSummary, AgentRun, PostRow, Subscription, TaskRow, TaskStatusCounts,
-    WAKE_WINDOW_SECS,
+    AgentDetail, AgentMonitorSummary, AgentOutput, AgentRun, PostRow, Subscription, TaskRow,
+    TaskStatusCounts, WAKE_WINDOW_SECS,
 };
 
 /// Derive the glanceable swarm status for one agent.
@@ -308,6 +308,45 @@ pub async fn list_agent_runs(
     .fetch_all(pool)
     .await
     .map_err(Into::into)
+}
+
+/// Transcript entries in id order.
+///
+/// Without `after_id`, returns the newest `limit` entries of each agent. With
+/// it, returns up to `limit` entries that follow, across the selected agents.
+pub async fn list_output(
+    pool: &PgPool,
+    agent_id: Option<&str>,
+    after_id: Option<i64>,
+    limit: i64,
+) -> Result<Vec<AgentOutput>, ApiError> {
+    let query = match after_id {
+        Some(after_id) => sqlx::query_as::<_, AgentOutput>(
+            "SELECT id, agent_id, kind, body, created_at
+             FROM agent_output
+             WHERE ($1::text IS NULL OR agent_id = $1) AND id > $3
+             ORDER BY id
+             LIMIT $2",
+        )
+        .bind(agent_id)
+        .bind(limit)
+        .bind(after_id),
+        None => sqlx::query_as::<_, AgentOutput>(
+            "SELECT o.id, o.agent_id, o.kind, o.body, o.created_at
+             FROM agents a
+             CROSS JOIN LATERAL (
+                 SELECT * FROM agent_output
+                 WHERE agent_id = a.id
+                 ORDER BY id DESC
+                 LIMIT $2
+             ) o
+             WHERE $1::text IS NULL OR a.id = $1
+             ORDER BY o.id",
+        )
+        .bind(agent_id)
+        .bind(limit),
+    };
+    query.fetch_all(pool).await.map_err(Into::into)
 }
 
 pub async fn agent_detail(

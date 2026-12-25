@@ -17,11 +17,31 @@ pub async fn insert_outbox(
     event_type: EventType,
     payload: Value,
 ) -> Result<(), sqlx::Error> {
+    insert_outbox_with_id(
+        tx,
+        Uuid::new_v4(),
+        aggregate_type,
+        aggregate_id,
+        event_type,
+        payload,
+    )
+    .await
+}
+
+/// Insert one unpublished outbox event whose id the caller already chose.
+pub async fn insert_outbox_with_id(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+    aggregate_type: &str,
+    aggregate_id: &str,
+    event_type: EventType,
+    payload: Value,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO outbox (id, aggregatetype, aggregateid, type, payload)
          VALUES ($1, $2, $3, $4, $5)",
     )
-    .bind(Uuid::new_v4())
+    .bind(id)
     .bind(aggregate_type)
     .bind(aggregate_id)
     .bind(event_type.as_str())

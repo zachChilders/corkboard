@@ -3,6 +3,8 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use corkboard_core::{EventType, OutputKind};
+use serde_json::Value;
 use sqlx::PgPool;
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -11,7 +13,9 @@ use crate::config::DispatcherConfig;
 use crate::consumer::{ConsumedRecord, EventConsumer};
 use crate::error::DispatchError;
 use crate::message::{BoardEvent, thread_id_for_event};
-use crate::store::{record_run, started_runs, subscribers_for_thread};
+use crate::store::{
+    mark_prompts_delivered, record_run, started_runs, subscribers_for_thread, undelivered_prompts,
+};
 use crate::wake::{WakeAdapter, WakeRequest};
 use crate::wakes_subscribers;
 
@@ -73,6 +77,9 @@ impl<W: WakeAdapter> Dispatcher<W> {
         let Some(event_type) = event.parsed_type() else {
             return Ok(IngestStats::default());
         };
+        if event_type == EventType::AgentPrompted {
+            return self.ingest_prompt(event).await;
+        }
         if !wakes_subscribers(event_type) {
             return Ok(IngestStats::default());
         }
@@ -101,6 +108,53 @@ impl<W: WakeAdapter> Dispatcher<W> {
         }
 
         Ok(stats)
+    }
+
+    /// Queue a wakeup for the one agent an operator prompted.
+    ///
+    /// Anyone holding the operator credential can prompt any registered agent.
+    /// One with no wake target gets a note in its transcript instead of the
+    /// wake failure that would stop the dispatcher.
+    async fn ingest_prompt(&mut self, event: &BoardEvent) -> Result<IngestStats, DispatchError> {
+        let mut stats = IngestStats::default();
+        let Some(agent_id) = event.payload.get("agent_id").and_then(Value::as_str) else {
+            eprintln!(
+                "corkboard-dispatcher: skipping prompt {} with no agent id",
+                event.id
+            );
+            return Ok(stats);
+        };
+        if !self.wake.can_prompt(agent_id) {
+            let mut tx = self.pool.begin().await?;
+            corkboard_db::append_agent_output(
+                &mut tx,
+                agent_id,
+                OutputKind::Status.as_str(),
+                "prompt not delivered: the dispatcher has no wake command or webhook for this agent",
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(stats);
+        }
+        if record_run(&self.pool, agent_id, event.id).await? {
+            stats.recorded += 1;
+            self.queue_wake(agent_id, Uuid::nil(), event.id);
+        } else {
+            stats.duplicates += 1;
+        }
+        Ok(stats)
+    }
+
+    /// Attach undelivered prompts, wake the agent, and mark them delivered.
+    async fn deliver(&self, request: &mut WakeRequest) -> Result<(), DispatchError> {
+        let prompts = undelivered_prompts(&self.pool, &request.event_ids).await?;
+        let (ids, bodies): (Vec<Uuid>, Vec<String>) = prompts.into_iter().unzip();
+        request.prompts = bodies;
+        self.wake.wake(request).await?;
+        if !ids.is_empty() {
+            mark_prompts_delivered(&self.pool, &ids).await?;
+        }
+        Ok(())
     }
 
     /// Wake agents whose batch window has elapsed.
@@ -214,12 +268,13 @@ impl<W: WakeAdapter> Dispatcher<W> {
             thread_ids.sort();
             let mut event_ids: Vec<Uuid> = pending.event_ids.into_iter().collect();
             event_ids.sort();
-            let request = WakeRequest {
+            let mut request = WakeRequest {
                 agent_id: agent_id.clone(),
                 thread_ids,
                 event_ids: event_ids.clone(),
+                prompts: Vec::new(),
             };
-            match self.wake.wake(&request).await {
+            match self.deliver(&mut request).await {
                 Ok(()) => {
                     for event_id in event_ids {
                         self.woken.insert((agent_id.clone(), event_id));
@@ -281,6 +336,7 @@ pub async fn run_from_env() -> Result<(), DispatchError> {
     let wake = crate::wake::wake_adapter_from_config(
         config.wake_webhooks.clone(),
         config.wake_commands.clone(),
+        pool.clone(),
     )?;
     let mut consumer = crate::consumer::KafkaEventConsumer::connect(
         &config.kafka_bootstrap_servers,

@@ -13,8 +13,8 @@ use crate::consumer::{ConsumedRecord, EventConsumer};
 use crate::error::DispatchError;
 use crate::message::BoardEvent;
 use crate::store::run_count_for_agent;
-use crate::wake::RecordingWakeAdapter;
-use crate::{Dispatcher, wakes_subscribers};
+use crate::wake::{LoggingWakeAdapter, RecordingWakeAdapter};
+use crate::{AgentCommand, CommandWakeAdapter, Dispatcher, wakes_subscribers};
 use corkboard_core::EventType;
 
 /// Serialize database tests so one `recover` pass cannot wake another test's
@@ -590,4 +590,171 @@ async fn publish_event(
         .await
         .map_err(|(error, _)| error.to_string())?;
     Ok(())
+}
+
+async fn insert_prompt(pool: &PgPool, agent_id: &str, body: &str) -> BoardEvent {
+    let event = board_event(
+        "agent_prompted",
+        "agent",
+        agent_id,
+        json!({ "agent_id": agent_id }),
+    );
+    sqlx::query("INSERT INTO agent_prompts (id, agent_id, body) VALUES ($1, $2, $3)")
+        .bind(event.id)
+        .bind(agent_id)
+        .bind(body)
+        .execute(pool)
+        .await
+        .expect("insert prompt");
+    event
+}
+
+async fn output_of(pool: &PgPool, agent_id: &str) -> Vec<(String, String)> {
+    sqlx::query_as("SELECT kind, body FROM agent_output WHERE agent_id = $1 ORDER BY id")
+        .bind(agent_id)
+        .fetch_all(pool)
+        .await
+        .expect("load output")
+}
+
+#[tokio::test]
+async fn prompt_wakes_only_its_agent_and_is_delivered_once() {
+    let Some(pool) = pool_from_env().await else {
+        eprintln!(
+            "skipping prompt_wakes_only_its_agent_and_is_delivered_once: DATABASE_URL is not set"
+        );
+        return;
+    };
+    let _guard = DB_LOCK.lock().await;
+    let agent = unique_agent_id("prompted");
+    insert_agent(&pool, &agent).await;
+    let first = insert_prompt(&pool, &agent, "first").await;
+    let second = insert_prompt(&pool, &agent, "second").await;
+
+    let wake = RecordingWakeAdapter::new();
+    let mut live = dispatcher(pool.clone(), wake.clone());
+    live.ingest(&first, Some(&agent)).await.expect("ingest");
+    live.ingest(&second, Some(&agent)).await.expect("ingest");
+    let replay = live.ingest(&first, Some(&agent)).await.expect("replay");
+    assert_eq!(replay.duplicates, 1);
+    live.flush_all().await.expect("flush");
+    let wakes = wake.snapshot();
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(wakes[0].agent_id, agent);
+    assert_eq!(wakes[0].prompts, ["first", "second"]);
+
+    // A restart wakes the still-started run again, without the old prompts.
+    let wake = RecordingWakeAdapter::new();
+    dispatcher(pool, wake.clone())
+        .recover()
+        .await
+        .expect("recover");
+    let wakes = wake.wakes_for(&agent);
+    assert_eq!(wakes.len(), 1);
+    assert!(wakes[0].prompts.is_empty());
+}
+
+#[tokio::test]
+async fn prompt_survives_a_failed_wake() {
+    let Some(pool) = pool_from_env().await else {
+        eprintln!("skipping prompt_survives_a_failed_wake: DATABASE_URL is not set");
+        return;
+    };
+    let _guard = DB_LOCK.lock().await;
+    let agent = unique_agent_id("retried");
+    insert_agent(&pool, &agent).await;
+    let event = insert_prompt(&pool, &agent, "try again").await;
+
+    let mut failing = dispatcher(pool.clone(), RecordingWakeAdapter::failing());
+    failing.ingest(&event, None).await.expect("ingest");
+    assert!(failing.flush_all().await.is_err());
+
+    let wake = RecordingWakeAdapter::new();
+    dispatcher(pool, wake.clone())
+        .recover()
+        .await
+        .expect("recover");
+    assert_eq!(wake.wakes_for(&agent)[0].prompts, ["try again"]);
+}
+
+#[tokio::test]
+async fn prompt_for_an_agent_with_no_wake_target_is_explained() {
+    let Some(pool) = pool_from_env().await else {
+        eprintln!(
+            "skipping prompt_for_an_agent_with_no_wake_target_is_explained: DATABASE_URL is not set"
+        );
+        return;
+    };
+    let _guard = DB_LOCK.lock().await;
+    let agent = unique_agent_id("unreachable");
+    insert_agent(&pool, &agent).await;
+    let event = insert_prompt(&pool, &agent, "hello?").await;
+
+    let mut dispatcher =
+        Dispatcher::with_batch_window(pool.clone(), LoggingWakeAdapter, Duration::ZERO);
+    dispatcher.ingest(&event, None).await.expect("ingest");
+
+    assert_eq!(run_count_for_agent(&pool, &agent).await.unwrap(), 0);
+    let output = output_of(&pool, &agent).await;
+    assert_eq!(output.len(), 1);
+    assert_eq!(output[0].0, "status");
+    assert!(output[0].1.starts_with("prompt not delivered"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn command_output_becomes_the_agent_transcript() {
+    let Some(pool) = pool_from_env().await else {
+        eprintln!("skipping command_output_becomes_the_agent_transcript: DATABASE_URL is not set");
+        return;
+    };
+    let _guard = DB_LOCK.lock().await;
+    let agent = unique_agent_id("talker");
+    insert_agent(&pool, &agent).await;
+    let event = insert_prompt(&pool, &agent, "speak").await;
+
+    let script = r#"grep -o '"prompts":.*]'
+echo '{"type":"assistant","session_id":"s","message":{"content":[{"type":"thinking","thinking":"my key is s3cr3t"}]}}'
+sleep 0.2; echo oops >&2; sleep 0.2; exit 3"#;
+    let commands = [(
+        agent.clone(),
+        AgentCommand {
+            command: vec!["/bin/sh".to_owned(), "-c".to_owned(), script.to_owned()],
+            cwd: None,
+            env: [("CORKBOARD_CREDENTIAL".to_owned(), "s3cr3t".to_owned())].into(),
+        },
+    )];
+    let wake = CommandWakeAdapter::new(commands.into()).with_transcripts(pool.clone());
+    let mut dispatcher = Dispatcher::with_batch_window(pool.clone(), wake, Duration::ZERO);
+    dispatcher.ingest(&event, None).await.expect("ingest");
+    dispatcher.flush_all().await.expect("flush");
+
+    let output = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let output = output_of(&pool, &agent).await;
+            if output
+                .last()
+                .is_some_and(|(_, body)| body.starts_with("run failed"))
+            {
+                return output;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("run ends");
+    let output: Vec<(&str, &str)> = output
+        .iter()
+        .map(|(kind, body)| (kind.as_str(), body.as_str()))
+        .collect();
+    assert_eq!(
+        output,
+        [
+            ("status", "run started"),
+            ("text", r#""prompts":["speak"]"#),
+            ("thinking", "my key is <redacted>"),
+            ("stderr", "oops"),
+            ("status", "run failed: exit status: 3"),
+        ]
+    );
 }

@@ -53,6 +53,8 @@ async fn migrations_apply_cleanly() {
 
     let names: Vec<&str> = tables.iter().map(|(name,)| name.as_str()).collect();
     for expected in [
+        "agent_output",
+        "agent_prompts",
         "agent_runs",
         "agents",
         "outbox",

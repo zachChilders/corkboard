@@ -4,17 +4,27 @@
 //! stdin. A wakeup is accepted once the process starts; the dispatcher does not
 //! wait for the run to finish. Each agent has at most one process at a time:
 //! wakeups that arrive during a run are merged into one follow-up run.
+//!
+//! The process's output is stored as the agent's transcript and echoed to the
+//! dispatcher's own stdout and stderr.
 
 use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use sqlx::PgPool;
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, Command};
 
 use crate::config::AgentCommand;
 use crate::error::DispatchError;
+use crate::output::{Stream, Transcript};
 use crate::wake::{WakeAdapter, WakeRequest};
+
+/// How long to wait for trailing output after the process exits. A background
+/// process it left behind can hold the pipes open indefinitely.
+const OUTPUT_GRACE: Duration = Duration::from_secs(2);
 
 /// Dispatcher settings and secrets that agent processes must not inherit.
 const WITHHELD_ENV: [&str; 5] = [
@@ -31,6 +41,8 @@ pub struct CommandWakeAdapter {
     commands: Arc<HashMap<String, AgentCommand>>,
     /// Agents with a live process, and the wakeup waiting for it to exit.
     running: Arc<Mutex<HashMap<String, Option<WakeRequest>>>>,
+    /// Where transcripts are stored, if anywhere.
+    pool: Option<PgPool>,
 }
 
 impl CommandWakeAdapter {
@@ -39,7 +51,18 @@ impl CommandWakeAdapter {
         Self {
             commands: Arc::new(commands),
             running: Arc::default(),
+            pool: None,
         }
+    }
+
+    /// Store each agent's output in `agent_output`.
+    pub fn with_transcripts(mut self, pool: PgPool) -> Self {
+        self.pool = Some(pool);
+        self
+    }
+
+    fn transcript(&self, agent_id: &str) -> Transcript {
+        Transcript::new(self.pool.clone(), agent_id, &self.commands[agent_id])
     }
 
     /// True when `agent_id` has a configured command.
@@ -60,7 +83,11 @@ impl CommandWakeAdapter {
         };
 
         let mut command = Command::new(program);
-        command.args(args).stdin(Stdio::piped());
+        command
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         for name in WITHHELD_ENV {
             command.env_remove(name);
         }
@@ -76,22 +103,30 @@ impl CommandWakeAdapter {
     async fn supervise(self, mut child: Child, mut request: WakeRequest) {
         loop {
             let agent_id = request.agent_id.clone();
-            finish(child, &request).await;
+            let transcript = self.transcript(&agent_id);
+            finish(child, &request, &transcript).await;
 
-            let mut running = self.running.lock().expect("running agents lock");
-            let Some(next) = running.get_mut(&agent_id).and_then(Option::take) else {
-                running.remove(&agent_id);
-                return;
+            let spawned = {
+                let mut running = self.running.lock().expect("running agents lock");
+                let Some(next) = running.get_mut(&agent_id).and_then(Option::take) else {
+                    running.remove(&agent_id);
+                    return;
+                };
+                request = next;
+                let spawned = self.spawn(&agent_id);
+                if spawned.is_err() {
+                    running.remove(&agent_id);
+                }
+                spawned
             };
-            child = match self.spawn(&agent_id) {
+            child = match spawned {
                 Ok(child) => child,
                 Err(error) => {
                     eprintln!("corkboard-dispatcher: {error}");
-                    running.remove(&agent_id);
+                    transcript.status(error.to_string()).await;
                     return;
                 }
             };
-            request = next;
         }
     }
 }
@@ -114,8 +149,19 @@ impl WakeAdapter for CommandWakeAdapter {
     }
 }
 
-/// Send the wakeup on stdin and wait for the process to exit.
-async fn finish(mut child: Child, request: &WakeRequest) {
+/// Send the wakeup on stdin, record output, and wait for the process to exit.
+async fn finish(mut child: Child, request: &WakeRequest, transcript: &Transcript) {
+    transcript.status("run started").await;
+    // Read before writing stdin so a full pipe cannot stall either side.
+    let stdout = child
+        .stdout
+        .take()
+        .map(|pipe| tokio::spawn(transcript.clone().capture(pipe, Stream::Stdout)));
+    let stderr = child
+        .stderr
+        .take()
+        .map(|pipe| tokio::spawn(transcript.clone().capture(pipe, Stream::Stderr)));
+
     if let Some(mut stdin) = child.stdin.take() {
         match serde_json::to_vec(request) {
             // A command is free to ignore stdin, so a closed pipe is not a failure.
@@ -123,17 +169,32 @@ async fn finish(mut child: Child, request: &WakeRequest) {
             Err(error) => eprintln!("corkboard-dispatcher: serialize wakeup: {error}"),
         }
     }
-    match child.wait().await {
-        Ok(status) if status.success() => {}
-        Ok(status) => eprintln!(
-            "corkboard-dispatcher: wake command for {} exited with {status}",
-            request.agent_id
-        ),
-        Err(error) => eprintln!(
-            "corkboard-dispatcher: wait for wake command for {}: {error}",
-            request.agent_id
-        ),
-    }
+    let outcome = match child.wait().await {
+        Ok(status) if status.success() => "run finished".to_owned(),
+        Ok(status) => {
+            eprintln!(
+                "corkboard-dispatcher: wake command for {} exited with {status}",
+                request.agent_id
+            );
+            format!("run failed: {status}")
+        }
+        Err(error) => {
+            eprintln!(
+                "corkboard-dispatcher: wait for wake command for {}: {error}",
+                request.agent_id
+            );
+            format!("run lost: {error}")
+        }
+    };
+    // Past the grace period the readers are detached, not stopped.
+    let _ = tokio::time::timeout(OUTPUT_GRACE, async {
+        for reader in [stdout, stderr].into_iter().flatten() {
+            let _ = reader.await;
+        }
+    })
+    .await;
+    transcript.status(outcome).await;
+    transcript.prune().await;
 }
 
 fn merge(into: &mut WakeRequest, from: &WakeRequest) {
@@ -143,6 +204,7 @@ fn merge(into: &mut WakeRequest, from: &WakeRequest) {
     into.event_ids.extend_from_slice(&from.event_ids);
     into.event_ids.sort();
     into.event_ids.dedup();
+    into.prompts.extend_from_slice(&from.prompts);
 }
 
 #[cfg(all(test, unix))]
@@ -176,6 +238,7 @@ mod tests {
             agent_id: "agent-1".to_owned(),
             thread_ids: vec![Uuid::new_v4()],
             event_ids: vec![Uuid::new_v4()],
+            prompts: Vec::new(),
         }
     }
 

@@ -77,7 +77,8 @@ impl BoardEvent {
             | EventType::TaskCreated
             | EventType::TaskHeartbeat
             | EventType::SubscriptionChanged
-            | EventType::ThreadGranted => None,
+            | EventType::ThreadGranted
+            | EventType::AgentPrompted => None,
         }
     }
 }
@@ -96,6 +97,7 @@ pub fn parse_event_type(value: &str) -> Option<EventType> {
         "task_reopened" => Some(EventType::TaskReopened),
         "subscription_changed" => Some(EventType::SubscriptionChanged),
         "thread_granted" => Some(EventType::ThreadGranted),
+        "agent_prompted" => Some(EventType::AgentPrompted),
         _ => None,
     }
 }
