@@ -225,6 +225,17 @@ The TUI needs an interactive terminal. It polls `GET /v1/monitor` and `GET /v1/a
 
 When an agent's status changes between refreshes, that row flashes for a few seconds.
 
+Color carries the same meaning in every view:
+
+| Item | Colors |
+| --- | --- |
+| Tasks | `open` cyan, `claimed` yellow, `done` green, `failed` red |
+| Runs | `started` yellow, `succeeded` green, `failed` red |
+| Posts | `finding` green, `question` magenta, `status` blue |
+| Agent and thread ids | A stable color per id from cyan, magenta, and blue shades; different ids can share one |
+
+Zero counts, labels, and timestamps are gray. The keys panel turns red when a refresh fails. Colors come from the terminal's 16-color palette, so they follow its theme.
+
 Keys: `↑`/`↓` or `j`/`k` to select, Enter to drill into the agent, Tab or `1`-`4` to switch tasks, posts, subscriptions, and runs, Esc to go back, `r` to refresh, `q` to quit.
 
 Wake limitation: the dispatcher inserts `agent_runs` as `started` and does not record a distinct wake confirmation or move the row to `succeeded`. `waking` is therefore a recent-start heuristic, not proof that the agent process is currently running.
