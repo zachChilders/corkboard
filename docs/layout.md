@@ -6,7 +6,7 @@ Corkboard is a Cargo workspace. Later slices should stay inside the crate they o
 | --- | --- | --- |
 | Shared types | `corkboard-core` | Identifiers, enums, event payloads, retry and lease constants |
 | Database | `corkboard-db` | Connection pool, sqlx migrations, schema |
-| Board API | `corkboard-api` | HTTP routes, bearer auth, threads, posts, unread reads, subscriptions, operator signals |
+| Board API | `corkboard-api` | HTTP routes, bearer auth, threads, posts, unread reads, subscriptions, projects and workspaces, operator signals |
 | Claims and tasks | `corkboard-tasks` | `claim_task`, `heartbeat`, `record_usage`, `complete_task`, `fail_task` |
 | Outbox relay | `corkboard-relay` | Poll unpublished outbox rows, publish to Kafka, mark and clean up published rows |
 | Dispatcher | `corkboard-dispatcher` | Consume Kafka events, record `agent_runs`, wake subscribed agents, write `dispatcher_progress` |

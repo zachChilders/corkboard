@@ -20,6 +20,9 @@ pub enum EventType {
     TaskReopened,
     SubscriptionChanged,
     ThreadGranted,
+    ProjectCreated,
+    WorkspaceAgentChanged,
+    WorkspaceArtifactChanged,
 }
 
 impl EventType {
@@ -37,6 +40,9 @@ impl EventType {
             Self::TaskReopened => "task_reopened",
             Self::SubscriptionChanged => "subscription_changed",
             Self::ThreadGranted => "thread_granted",
+            Self::ProjectCreated => "project_created",
+            Self::WorkspaceAgentChanged => "workspace_agent_changed",
+            Self::WorkspaceArtifactChanged => "workspace_artifact_changed",
         }
     }
 }
