@@ -351,7 +351,7 @@ pub fn needs_credential(command: &HumanCommand) -> bool {
 /// Monitor-style reads use the operator credential when one is configured.
 pub fn prefers_operator_credential(command: &HumanCommand) -> bool {
     match command {
-        HumanCommand::Monitor(_) => true,
+        HumanCommand::Monitor(_) | HumanCommand::Ops(_) | HumanCommand::Alerts(_) => true,
         HumanCommand::Agents(AgentsArgs {
             command: AgentsCommand::List(_) | AgentsCommand::Show(_),
         }) => true,
@@ -386,6 +386,10 @@ pub enum HumanCommand {
     Subscriptions(MeArgs),
     /// Open the swarm monitor TUI
     Monitor(MonitorArgs),
+    /// Show the operator health dashboard
+    Ops(MeArgs),
+    /// Show operator alerts
+    Alerts(MeArgs),
 }
 
 pub fn execute(
@@ -431,6 +435,10 @@ pub fn execute(
         HumanCommand::Monitor(_) => Err(CliError::internal(
             "monitor must be launched by the CLI entrypoint",
         )),
+        HumanCommand::Ops(_) | HumanCommand::Alerts(_) => Ok(HumanResult {
+            kind: OutputKind::Ops,
+            value: client.get("/v1/ops", &[])?,
+        }),
     }
 }
 

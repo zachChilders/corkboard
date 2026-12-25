@@ -17,6 +17,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
+use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::command::CommandWakeAdapter;
@@ -32,6 +33,9 @@ pub struct WakeRequest {
     pub thread_ids: Vec<Uuid>,
     /// Outbox event ids recorded for this agent in this batch.
     pub event_ids: Vec<Uuid>,
+    /// Operator prompts for this agent, oldest first. Omitted from JSON when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub prompts: Vec<String>,
 }
 
 /// Starts a run for one agent. Production uses a command, webhook, or logger; tests record.
@@ -39,6 +43,11 @@ pub trait WakeAdapter: Send + Sync {
     /// Wake `request.agent_id`. Returning `Ok` means the adapter accepted the wakeup.
     fn wake(&self, request: &WakeRequest)
     -> impl Future<Output = Result<(), DispatchError>> + Send;
+
+    /// Whether `agent_id` has somewhere to deliver an operator prompt.
+    fn can_prompt(&self, _agent_id: &str) -> bool {
+        true
+    }
 }
 
 /// Writes wakeups to stderr. Used when no wake target is configured.
@@ -52,6 +61,10 @@ impl WakeAdapter for LoggingWakeAdapter {
             request.agent_id, request.thread_ids, request.event_ids
         );
         Ok(())
+    }
+
+    fn can_prompt(&self, _agent_id: &str) -> bool {
+        false
     }
 }
 
@@ -153,19 +166,26 @@ impl WakeAdapter for WebhookWakeAdapter {
         }
         Ok(())
     }
+
+    fn can_prompt(&self, agent_id: &str) -> bool {
+        self.hooks.contains_key(agent_id)
+    }
 }
 
 /// Route wakeups to configured commands and webhooks, or log when there are none.
+///
+/// `pool` stores the transcripts of agents run as commands.
 pub fn wake_adapter_from_config(
     hooks: HashMap<String, AgentWebhook>,
     commands: HashMap<String, AgentCommand>,
+    pool: PgPool,
 ) -> Result<ConfiguredWakeAdapter, DispatchError> {
     if hooks.is_empty() && commands.is_empty() {
         Ok(ConfiguredWakeAdapter::Log(LoggingWakeAdapter))
     } else {
         Ok(ConfiguredWakeAdapter::Routed {
             webhook: WebhookWakeAdapter::new(hooks)?,
-            command: CommandWakeAdapter::new(commands),
+            command: CommandWakeAdapter::new(commands).with_transcripts(pool),
         })
     }
 }
@@ -194,6 +214,15 @@ impl WakeAdapter for ConfiguredWakeAdapter {
                 } else {
                     webhook.wake(request).await
                 }
+            }
+        }
+    }
+
+    fn can_prompt(&self, agent_id: &str) -> bool {
+        match self {
+            Self::Log(adapter) => adapter.can_prompt(agent_id),
+            Self::Routed { webhook, command } => {
+                command.handles(agent_id) || webhook.can_prompt(agent_id)
             }
         }
     }

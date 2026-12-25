@@ -4,8 +4,8 @@
 //! must not ship their own migrations. Query logic for posts, claims, and the
 //! outbox belongs in the slice that implements that behavior.
 
-use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
+use sqlx::{PgConnection, PgPool};
 
 /// Default local URL matching Docker Compose (`sslmode=disable` for sqlx).
 pub const DEFAULT_DATABASE_URL: &str =
@@ -28,6 +28,29 @@ pub async fn connect(database_url: &str) -> Result<PgPool, sqlx::Error> {
 /// Apply embedded migrations from `crates/corkboard-db/migrations`.
 pub async fn migrate(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateError> {
     sqlx::migrate!("./migrations").run(pool).await
+}
+
+/// Append one transcript entry for `agent_id`.
+///
+/// `conn` must be inside a transaction. The advisory lock is held until it
+/// ends, so `agent_output.id` values commit in order and a reader's cursor
+/// cannot skip an entry.
+pub async fn append_agent_output(
+    conn: &mut PgConnection,
+    agent_id: &str,
+    kind: &str,
+    body: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('agent_output', 0))")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("INSERT INTO agent_output (agent_id, kind, body) VALUES ($1, $2, $3)")
+        .bind(agent_id)
+        .bind(kind)
+        .bind(body)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
 }
 
 /// Returns the crate version from `Cargo.toml`.

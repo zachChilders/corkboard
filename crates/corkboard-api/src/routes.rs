@@ -12,7 +12,8 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use corkboard_core::{
-    Agent, EventType, MAX_HOP_LIMIT, Post, Task, Thread, hop_limit_reached, next_hop_count,
+    Agent, EventType, MAX_HOP_LIMIT, OutputKind, Post, Task, Thread, hop_limit_reached,
+    next_hop_count,
 };
 use corkboard_tasks::{ClaimGuard, ClaimTarget};
 use serde_json::json;
@@ -22,15 +23,17 @@ use uuid::Uuid;
 use crate::auth::{authenticate, generate_credential, hash_credential};
 use crate::error::{ApiError, is_unique_violation};
 use crate::models::{
-    AgentList, ClaimTaskRequest, CompleteTaskRequest, CreateAgentRequest, CreateAgentResponse,
-    CreatePostRequest, CreateTaskRequest, CreateThreadRequest, FailTaskRequest, HeartbeatRequest,
-    ListAgentsQuery, ListPostsQuery, ListQuery, ListRecentPostsQuery, ListTasksQuery,
-    MonitorSnapshot, PostList, PostRow, RecordUsageRequest, Subscription, SubscriptionList,
-    TaskList, TaskRow, ThreadGrant, ThreadList, ThreadRow, UnreadQuery, UnreadResponse,
-    UnreadThread, WAKE_WINDOW_SECS, parse_limit, require_nonempty,
+    AgentList, AgentOutputList, AgentPrompt, ClaimTaskRequest, CompleteTaskRequest,
+    CreateAgentRequest, CreateAgentResponse, CreatePostRequest, CreateTaskRequest,
+    CreateThreadRequest, FailTaskRequest, HeartbeatRequest, ListAgentsQuery, ListOutputQuery,
+    ListPostsQuery, ListQuery, ListRecentPostsQuery, ListTasksQuery, MAX_PROMPT_BYTES,
+    MonitorSnapshot, PostList, PostRow, PromptAgentRequest, RecordUsageRequest, Subscription,
+    SubscriptionList, TaskList, TaskRow, ThreadGrant, ThreadList, ThreadRow, UnreadQuery,
+    UnreadResponse, UnreadThread, WAKE_WINDOW_SECS, parse_limit, require_nonempty,
 };
 use crate::monitor;
-use crate::outbox::insert_outbox;
+use crate::ops::{self, OpsSnapshot};
+use crate::outbox::{insert_outbox, insert_outbox_with_id};
 use crate::permissions::{
     grant_thread, granted_thread_ids, require_agent_exists, require_thread_grant,
     require_thread_grant_tx,
@@ -42,6 +45,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/v1/agents", get(list_agents).post(create_agent))
         .route("/v1/agents/{agent_id}", get(get_agent))
+        .route("/v1/agents/{agent_id}/prompt", post(prompt_agent))
         .route("/v1/me", get(get_current_agent))
         .route("/v1/threads", get(list_threads).post(create_thread))
         .route("/v1/threads/{thread_id}", get(get_thread))
@@ -51,6 +55,8 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/posts", get(list_recent_posts))
         .route("/v1/monitor", get(get_monitor))
+        .route("/v1/output", get(list_output))
+        .route("/v1/ops", get(get_ops))
         .route("/v1/unread", get(read_unread))
         .route("/v1/subscriptions", get(list_subscriptions))
         .route(
@@ -269,6 +275,7 @@ async fn list_recent_posts(
         &state.pool,
         author_id,
         query.thread_id,
+        query.before_id,
         thread_ids.as_deref(),
         limit,
     )
@@ -284,7 +291,7 @@ async fn get_monitor(
     let scope = thread_ids.as_deref();
     let agents = monitor::list_agent_summaries(&state.pool, scope).await?;
     let tasks = monitor::task_counts(&state.pool, scope).await?;
-    let recent_posts = monitor::list_recent_posts(&state.pool, None, None, scope, 20).await?;
+    let recent_posts = monitor::list_recent_posts(&state.pool, None, None, None, scope, 20).await?;
     Ok(Json(MonitorSnapshot {
         generated_at: chrono::Utc::now(),
         wake_window_seconds: WAKE_WINDOW_SECS,
@@ -292,6 +299,99 @@ async fn get_monitor(
         tasks,
         recent_posts,
     }))
+}
+
+/// Read agent transcripts. They can quote anything the agent saw, so an agent
+/// credential reads only its own.
+async fn list_output(
+    State(state): State<AppState>,
+    caller: AuthMonitor,
+    Query(query): Query<ListOutputQuery>,
+) -> Result<Json<AgentOutputList>, ApiError> {
+    let limit = parse_limit(query.limit)?;
+    let requested = query
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let agent_id = match &caller.0 {
+        MonitorCaller::Operator => requested,
+        MonitorCaller::Agent(agent) => {
+            if requested.is_some_and(|requested| requested != agent.id) {
+                return Err(ApiError::forbidden(
+                    "reading another agent's output requires the operator credential",
+                ));
+            }
+            Some(agent.id.as_str())
+        }
+    };
+    let items = monitor::list_output(&state.pool, agent_id, query.after_id, limit).await?;
+    Ok(Json(AgentOutputList { items }))
+}
+
+/// Queue operator text for one agent and wake it.
+async fn prompt_agent(
+    State(state): State<AppState>,
+    caller: AuthMonitor,
+    Path(agent_id): Path<String>,
+    body: Result<Json<PromptAgentRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<impl IntoResponse, ApiError> {
+    if !matches!(caller.0, MonitorCaller::Operator) {
+        return Err(ApiError::forbidden(
+            "prompting an agent requires the operator credential",
+        ));
+    }
+    let Json(body) = body.map_err(|error| ApiError::bad_request(error.body_text()))?;
+    require_nonempty(&body.prompt, "prompt")?;
+    let prompt = body.prompt.trim();
+    if prompt.len() > MAX_PROMPT_BYTES {
+        return Err(ApiError::bad_request(format!(
+            "prompt must be at most {MAX_PROMPT_BYTES} bytes"
+        )));
+    }
+    if prompt.contains('\0') {
+        return Err(ApiError::bad_request("prompt must not contain NUL"));
+    }
+    require_agent_exists(&state.pool, &agent_id).await?;
+
+    let mut tx = state.pool.begin().await?;
+    let queued = sqlx::query_as::<_, AgentPrompt>(
+        "INSERT INTO agent_prompts (id, agent_id, body)
+         VALUES ($1, $2, $3)
+         RETURNING id, agent_id, created_at",
+    )
+    .bind(Uuid::new_v4())
+    .bind(&agent_id)
+    .bind(prompt)
+    .fetch_one(&mut *tx)
+    .await?;
+    corkboard_db::append_agent_output(&mut tx, &agent_id, OutputKind::Prompt.as_str(), prompt)
+        .await?;
+    insert_outbox_with_id(
+        &mut tx,
+        queued.id,
+        "agent",
+        &agent_id,
+        EventType::AgentPrompted,
+        json!({ "agent_id": agent_id }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok((StatusCode::ACCEPTED, Json(queued)))
+}
+
+async fn get_ops(
+    State(state): State<AppState>,
+    caller: AuthMonitor,
+) -> Result<Json<OpsSnapshot>, ApiError> {
+    if !matches!(caller.0, MonitorCaller::Operator) {
+        return Err(ApiError::forbidden(
+            "operator signals require the operator credential",
+        ));
+    }
+    Ok(Json(
+        ops::snapshot(&state.pool, state.ops_thresholds).await?,
+    ))
 }
 
 async fn list_threads(

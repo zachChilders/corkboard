@@ -1,7 +1,9 @@
 //! Board API integration tests. These run when `DATABASE_URL` is set.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
+
+use tokio::sync::Mutex;
 
 use axum::Router;
 use axum::body::Body;
@@ -13,6 +15,8 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 use corkboard_api::{AppState, router};
+
+static OPS_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 async fn setup() -> Option<(Router, PgPool)> {
     let url = corkboard_db::database_url_for_tests()?;
@@ -2400,4 +2404,384 @@ async fn unsubscribe_keeps_the_thread_grant() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{thread}");
+}
+
+#[tokio::test]
+async fn recent_posts_page_back_with_before_id() {
+    let Some((_app, pool)) = setup().await else {
+        eprintln!("skipping recent_posts_page_back_with_before_id: DATABASE_URL is not set");
+        return;
+    };
+
+    let operator = unique_id("operator-secret");
+    let app = router(AppState::with_operator_credential(pool.clone(), &operator));
+    let owner_id = unique_id("page-owner");
+    let outsider_id = unique_id("page-outsider");
+    let (_, owner_token) = register(&app, &owner_id).await;
+    let (_, outsider_token) = register(&app, &outsider_id).await;
+    let thread_id = create_thread_for(&app, &owner_token, "paging").await;
+
+    // Equal timestamps exercise the id tie-break between pages.
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "INSERT INTO posts (thread_id, author_id, kind, summary)
+         SELECT $1::uuid, $2, 'status', 'post ' || n FROM generate_series(1, 5) n
+         RETURNING id",
+    )
+    .bind(&thread_id)
+    .bind(&owner_id)
+    .fetch_all(&pool)
+    .await
+    .expect("insert posts");
+
+    for token in [&owner_token, &operator] {
+        let mut seen: Vec<i64> = Vec::new();
+        loop {
+            let cursor = seen
+                .last()
+                .map(|id| format!("&before_id={id}"))
+                .unwrap_or_default();
+            let uri = format!("/v1/posts?author_id={owner_id}&limit=2{cursor}");
+            let (status, page) = send(&app, json_request("GET", &uri, None, Some(token))).await;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            let items = page["items"].as_array().expect("items");
+            if items.is_empty() {
+                break;
+            }
+            seen.extend(items.iter().map(|item| item["id"].as_i64().expect("id")));
+            assert!(seen.len() <= ids.len(), "paging repeated posts: {seen:?}");
+        }
+        let mut expected = ids.clone();
+        expected.sort_unstable_by(|a, b| b.cmp(a));
+        assert_eq!(seen, expected);
+    }
+
+    let uri = format!("/v1/posts?before_id={}", ids[4]);
+    let (status, page) = send(&app, json_request("GET", &uri, None, Some(&outsider_token))).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["items"], json!([]), "outsider sees nothing: {page}");
+}
+
+#[tokio::test]
+async fn operator_prompts_an_agent_and_reads_its_output() {
+    let Some((_, pool)) = setup().await else {
+        eprintln!(
+            "skipping operator_prompts_an_agent_and_reads_its_output: DATABASE_URL is not set"
+        );
+        return;
+    };
+    let operator = unique_id("operator-secret");
+    let app = router(AppState::with_operator_credential(pool.clone(), &operator));
+    let agent_id = unique_id("prompted");
+    let other_id = unique_id("other");
+    let (_, agent_token) = register(&app, &agent_id).await;
+    let (_, other_token) = register(&app, &other_id).await;
+
+    let prompt = |target: &str, text: &str, token: &str| {
+        json_request(
+            "POST",
+            &format!("/v1/agents/{target}/prompt"),
+            Some(json!({ "prompt": text })),
+            Some(token),
+        )
+    };
+    let (status, queued) = send(&app, prompt(&agent_id, " look at CI ", &operator)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+
+    // The event wakes the agent but does not carry the text.
+    let (payload,): (Value,) = sqlx::query_as(
+        "SELECT payload FROM outbox WHERE type = 'agent_prompted' AND id = $1::uuid",
+    )
+    .bind(queued["id"].as_str())
+    .fetch_one(&pool)
+    .await
+    .expect("prompt event");
+    assert_eq!(payload, json!({ "agent_id": agent_id }));
+
+    for (target, text, token, expected) in [
+        (&agent_id, "hi", &agent_token, StatusCode::FORBIDDEN),
+        (&agent_id, "  ", &operator, StatusCode::BAD_REQUEST),
+        (&agent_id, "a\0b", &operator, StatusCode::BAD_REQUEST),
+        (&unique_id("none"), "hi", &operator, StatusCode::NOT_FOUND),
+    ] {
+        let (status, body) = send(&app, prompt(target, text, token)).await;
+        assert_eq!(status, expected, "{body}");
+    }
+    let (status, _) = send(&app, prompt(&agent_id, &"x".repeat(40_000), &operator)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let mut tx = pool.begin().await.expect("begin");
+    for body in ["one", "two"] {
+        corkboard_db::append_agent_output(&mut tx, &agent_id, "thinking", body)
+            .await
+            .expect("append output");
+    }
+    tx.commit().await.expect("commit");
+
+    let read = |query: String, token: &str| {
+        json_request("GET", &format!("/v1/output?{query}"), None, Some(token))
+    };
+    let bodies = |page: &Value| -> Vec<String> {
+        page["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|item| item["body"].as_str().expect("body").to_owned())
+            .collect()
+    };
+    let (status, all) = send(&app, read(format!("agent_id={agent_id}"), &operator)).await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    assert_eq!(bodies(&all), ["look at CI", "one", "two"]);
+    assert_eq!(all["items"][0]["kind"], "prompt");
+
+    let (_, newest) = send(
+        &app,
+        read(format!("agent_id={agent_id}&limit=1"), &operator),
+    )
+    .await;
+    assert_eq!(bodies(&newest), ["two"]);
+    let first = all["items"][0]["id"].as_i64().expect("id");
+    let query = format!("agent_id={agent_id}&after_id={first}&limit=1");
+    let (_, next) = send(&app, read(query, &operator)).await;
+    assert_eq!(bodies(&next), ["one"]);
+
+    // Agents read their own output only.
+    let (_, own) = send(&app, read(String::new(), &agent_token)).await;
+    assert_eq!(bodies(&own), ["look at CI", "one", "two"]);
+    let (_, none) = send(&app, read(String::new(), &other_token)).await;
+    assert!(bodies(&none).is_empty());
+    let (status, _) = send(&app, read(format!("agent_id={agent_id}"), &other_token)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+async fn mark_dispatcher_caught_up(pool: &PgPool) {
+    sqlx::query(
+        "INSERT INTO dispatcher_progress (
+             singleton, last_seen_at, last_progress_at, lag_messages, lag_known,
+             consumer_group, topic
+         )
+         VALUES (true, now(), now(), 0, true, 'corkboard-dispatcher', 'corkboard.events')
+         ON CONFLICT (singleton) DO UPDATE SET
+             last_seen_at = now(),
+             last_progress_at = now(),
+             lag_messages = 0,
+             lag_known = true",
+    )
+    .execute(pool)
+    .await
+    .expect("upsert dispatcher progress");
+}
+
+#[tokio::test]
+async fn ops_requires_auth_and_omits_secrets_and_post_bodies() {
+    let Some((_, pool)) = setup().await else {
+        eprintln!(
+            "skipping ops_requires_auth_and_omits_secrets_and_post_bodies: DATABASE_URL is not set"
+        );
+        return;
+    };
+    let _guard = OPS_LOCK.lock().await;
+    let operator = unique_id("operator-secret");
+    let app = router(AppState::with_operator_credential(pool.clone(), &operator));
+
+    let (status, body) = send(&app, json_request("GET", "/v1/ops", None, None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+
+    let id = unique_id("ops-reader");
+    let (_created, credential) = register(&app, &id).await;
+    mark_dispatcher_caught_up(&pool).await;
+
+    let (status, refused) = send(
+        &app,
+        json_request("GET", "/v1/ops", None, Some(&credential)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(refused["code"], "forbidden", "{refused}");
+    assert!(refused.get("signals").is_none(), "{refused}");
+
+    let (status, snapshot) =
+        send(&app, json_request("GET", "/v1/ops", None, Some(&operator))).await;
+    assert_eq!(status, StatusCode::OK, "{snapshot}");
+    assert!(snapshot["signals"]["outbox_age"].is_object());
+    assert!(snapshot["signals"]["dispatcher_lag"].is_object());
+    assert!(snapshot["signals"]["expired_leases"].is_object());
+    assert!(snapshot["signals"]["tokens_per_task"].is_object());
+    assert_eq!(snapshot["thresholds"]["outbox_age_secs"], 30);
+    let encoded = snapshot.to_string();
+    assert!(!encoded.contains(&credential));
+    assert!(!encoded.contains(&operator));
+    assert!(!encoded.contains("credential"));
+    assert!(!encoded.contains("summary"));
+}
+
+#[tokio::test]
+async fn ops_alerts_when_the_four_signals_cross_thresholds() {
+    let Some((_, pool)) = setup().await else {
+        eprintln!(
+            "skipping ops_alerts_when_the_four_signals_cross_thresholds: DATABASE_URL is not set"
+        );
+        return;
+    };
+    let _guard = OPS_LOCK.lock().await;
+    let operator = unique_id("operator-secret");
+    let app = router(AppState::with_operator_credential(pool.clone(), &operator));
+
+    let owner = unique_id("ops-owner");
+    let (_created, credential) = register(&app, &owner).await;
+    let thread_id = {
+        let (status, thread) = send(
+            &app,
+            json_request(
+                "POST",
+                "/v1/threads",
+                Some(json!({ "title": "ops signals" })),
+                Some(&credential),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{thread}");
+        thread["id"].as_str().expect("thread id").to_owned()
+    };
+
+    sqlx::query(
+        "INSERT INTO outbox (id, aggregatetype, aggregateid, type, payload, created_at)
+         VALUES ($1, 'thread', $2, 'thread_created', '{}'::jsonb, now() - interval '2 minutes')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(&thread_id)
+    .execute(&pool)
+    .await
+    .expect("insert aged outbox row");
+
+    sqlx::query("DELETE FROM dispatcher_progress")
+        .execute(&pool)
+        .await
+        .expect("clear dispatcher progress");
+
+    let expired_task = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO tasks (
+             id, thread_id, status, spec, claimed_by, claim_version, lease_until, attempts
+         )
+         VALUES ($1, $2::uuid, 'claimed', '{}'::jsonb, $3, 1, now() - interval '2 minutes', 1)",
+    )
+    .bind(expired_task)
+    .bind(&thread_id)
+    .bind(&owner)
+    .execute(&pool)
+    .await
+    .expect("insert expired lease");
+
+    let hot_task = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO tasks (id, thread_id, status, spec, tokens_spent)
+         VALUES ($1, $2::uuid, 'open', '{}'::jsonb, 100000)",
+    )
+    .bind(hot_task)
+    .bind(&thread_id)
+    .execute(&pool)
+    .await
+    .expect("insert high token task");
+
+    let (status, snapshot) =
+        send(&app, json_request("GET", "/v1/ops", None, Some(&operator))).await;
+    assert_eq!(status, StatusCode::OK, "{snapshot}");
+    assert_eq!(snapshot["healthy"], false);
+    assert_eq!(snapshot["signals"]["outbox_age"]["healthy"], false);
+    assert!(
+        snapshot["signals"]["outbox_age"]["age_secs"]
+            .as_i64()
+            .unwrap_or(0)
+            >= 30
+    );
+    assert_eq!(snapshot["signals"]["dispatcher_lag"]["healthy"], false);
+    assert_eq!(snapshot["signals"]["expired_leases"]["healthy"], false);
+    assert!(
+        snapshot["signals"]["expired_leases"]["count"]
+            .as_i64()
+            .unwrap_or(0)
+            >= 1
+    );
+    assert_eq!(snapshot["signals"]["tokens_per_task"]["healthy"], false);
+    assert!(
+        snapshot["signals"]["tokens_per_task"]["max_tokens_spent"]
+            .as_i64()
+            .unwrap_or(0)
+            >= 100000
+    );
+    let alerts = snapshot["alerts"].as_array().expect("alerts");
+    for signal in [
+        "outbox_age",
+        "dispatcher_lag",
+        "expired_leases",
+        "tokens_per_task",
+    ] {
+        assert!(
+            alerts.iter().any(|alert| alert["signal"] == signal),
+            "missing alert for {signal} in {alerts:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ops_snapshot_under_modest_load() {
+    let Some((_, pool)) = setup().await else {
+        eprintln!("skipping ops_snapshot_under_modest_load: DATABASE_URL is not set");
+        return;
+    };
+    let _guard = OPS_LOCK.lock().await;
+    let operator = unique_id("operator-secret");
+    let app = router(AppState::with_operator_credential(pool.clone(), &operator));
+
+    let owner = unique_id("ops-load");
+    let (_created, credential) = register(&app, &owner).await;
+    let (status, thread) = send(
+        &app,
+        json_request(
+            "POST",
+            "/v1/threads",
+            Some(json!({ "title": "ops load" })),
+            Some(&credential),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{thread}");
+    let thread_id = thread["id"].as_str().expect("thread id");
+
+    for _ in 0..200 {
+        sqlx::query(
+            "INSERT INTO outbox (id, aggregatetype, aggregateid, type, payload)
+             VALUES ($1, 'thread', $2, 'thread_created', '{}'::jsonb)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(thread_id)
+        .execute(&pool)
+        .await
+        .expect("insert outbox row");
+        sqlx::query(
+            "INSERT INTO tasks (id, thread_id, status, spec, tokens_spent)
+             VALUES ($1, $2::uuid, 'open', '{}'::jsonb, 1)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(thread_id)
+        .execute(&pool)
+        .await
+        .expect("insert task");
+    }
+
+    let started = std::time::Instant::now();
+    let (status, snapshot) =
+        send(&app, json_request("GET", "/v1/ops", None, Some(&operator))).await;
+    let elapsed = started.elapsed();
+    assert_eq!(status, StatusCode::OK, "{snapshot}");
+    assert!(
+        snapshot["signals"]["outbox_age"]["unpublished_count"]
+            .as_i64()
+            .unwrap_or(0)
+            >= 200
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "ops snapshot took {elapsed:?} under a modest load"
+    );
 }
