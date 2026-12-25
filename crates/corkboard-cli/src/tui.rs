@@ -27,7 +27,7 @@ use crossterm::terminal::{
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Cell, Paragraph, Row, Table, TableState, Wrap};
 use serde_json::{Value, json};
@@ -55,63 +55,28 @@ pub fn status_color(status: &str) -> Color {
     }
 }
 
-/// Color for a task status. Yellow is in flight, matching a waking agent.
-fn task_color(status: &str) -> Color {
+/// Border and marker of the selected or focused thing.
+const ACCENT: Color = Color::Cyan;
+
+/// Color for a task or run status: failures stand out, finished work recedes.
+fn outcome_color(status: &str) -> Color {
     match status {
-        "open" => Color::Cyan,
-        "claimed" => Color::Yellow,
-        "done" => Color::Green,
         "failed" => Color::Red,
-        _ => Color::DarkGray,
+        "done" | "succeeded" | "-" => Color::DarkGray,
+        _ => Color::Reset,
     }
-}
-
-/// Color for an `agent_runs` status.
-fn run_color(status: &str) -> Color {
-    match status {
-        "started" => Color::Yellow,
-        "succeeded" => Color::Green,
-        "failed" => Color::Red,
-        _ => Color::DarkGray,
-    }
-}
-
-/// Color for a post kind.
-fn kind_color(kind: &str) -> Color {
-    match kind {
-        "finding" => Color::Green,
-        "question" => Color::Magenta,
-        "status" => Color::Blue,
-        _ => Color::DarkGray,
-    }
-}
-
-/// Stable color for an agent or thread id, so the same id is recognizable in
-/// every view. Skips red, yellow, and green, which carry status meaning.
-fn id_color(id: &str) -> Color {
-    const COLORS: [Color; 6] = [
-        Color::Cyan,
-        Color::Magenta,
-        Color::Blue,
-        Color::LightCyan,
-        Color::LightMagenta,
-        Color::LightBlue,
-    ];
-    let hash = id.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
-        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
-    });
-    COLORS[hash as usize % COLORS.len()]
 }
 
 fn colored(text: impl Into<String>, color: Color) -> Span<'static> {
     Span::styled(text.into(), Style::default().fg(color))
 }
 
+fn strong(text: impl Into<String>) -> Span<'static> {
+    Span::styled(text.into(), Style::default().add_modifier(Modifier::BOLD))
+}
+
 fn bold(text: impl Into<String>, color: Color) -> Span<'static> {
-    Span::styled(
-        text.into(),
-        Style::default().fg(color).add_modifier(Modifier::BOLD),
-    )
+    strong(text).fg(color)
 }
 
 /// Secondary text: labels, timestamps, and placeholders.
@@ -119,19 +84,20 @@ fn dim(text: impl Into<String>) -> Span<'static> {
     colored(text, Color::DarkGray)
 }
 
-/// A count in its color, dimmed when there is nothing to see.
-fn count(text: String, color: Color) -> Span<'static> {
+/// A count, dimmed when there is nothing to see.
+fn count(text: String) -> Span<'static> {
     if text == "0" || text == "-" {
         dim(text)
     } else {
-        bold(text, color)
+        strong(text)
     }
 }
 
-fn panel(title: impl Into<Line<'static>>, color: Color) -> Block<'static> {
+/// Bordered block. Borders stay gray unless they mark focus or a problem.
+fn panel(title: impl Into<Line<'static>>) -> Block<'static> {
     Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(color))
+        .border_style(Style::default().fg(Color::DarkGray))
         .title(title)
 }
 
@@ -195,19 +161,9 @@ impl Pane {
             Pane::Runs => "5 runs",
         }
     }
-
-    fn color(self) -> Color {
-        match self {
-            Pane::Live => Color::Green,
-            Pane::Tasks => Color::Yellow,
-            Pane::Posts => Color::Magenta,
-            Pane::Subscriptions => Color::Cyan,
-            Pane::Runs => Color::Blue,
-        }
-    }
 }
 
-/// Pane tabs, with the active one filled in.
+/// Pane tabs, with the active one accented.
 fn pane_tabs(active: Pane) -> Line<'static> {
     Line::from(
         PANES
@@ -215,15 +171,9 @@ fn pane_tabs(active: Pane) -> Line<'static> {
             .map(|pane| {
                 let label = format!(" {} ", pane.label());
                 if pane == active {
-                    Span::styled(
-                        label,
-                        Style::default()
-                            .fg(Color::Black)
-                            .bg(pane.color())
-                            .add_modifier(Modifier::BOLD),
-                    )
+                    bold(label, ACCENT)
                 } else {
-                    colored(label, pane.color())
+                    dim(label)
                 }
             })
             .collect::<Vec<_>>(),
@@ -650,40 +600,39 @@ fn header(app: &App) -> Paragraph<'static> {
         .filter(|agent| agent.get("status").and_then(Value::as_str) == Some("working"))
         .count();
     let mut spans = vec![
-        bold("corkboard swarm", Color::Cyan),
+        strong("corkboard swarm"),
         dim("   agents "),
-        count(agents.len().to_string(), Color::Cyan),
+        count(agents.len().to_string()),
         dim("   waking "),
-        count(waking.to_string(), status_color("waking")),
+        count(waking.to_string()),
         dim("   working "),
-        count(working.to_string(), status_color("working")),
+        count(working.to_string()),
         dim("   tasks"),
     ];
     for status in ["open", "claimed", "done", "failed"] {
         spans.push(dim(format!(" {status} ")));
-        spans.push(count(num(&tasks, status), task_color(status)));
+        let mut span = count(num(&tasks, status));
+        if status == "failed" && num(&tasks, status) != "0" {
+            span = span.fg(outcome_color(status));
+        }
+        spans.push(span);
     }
     let ops = if app.ops_forbidden {
         dim("ops unavailable: operator credential required").into()
     } else {
         ops_header(app.ops.as_ref())
     };
-    let alert = app
-        .ops
-        .as_ref()
-        .is_some_and(|ops| ops["healthy"].as_bool() != Some(true));
-    let color = if alert { Color::Red } else { Color::Cyan };
-    Paragraph::new(vec![Line::from(spans), ops]).block(panel(bold("monitor", color), color))
+    Paragraph::new(vec![Line::from(spans), ops]).block(panel("monitor"))
 }
 
-/// Operator signals, each green or red by the health the API reports for it.
+/// Operator signals, red when the API reports it unhealthy.
 fn ops_header(ops: Option<&Value>) -> Line<'static> {
     let Some(ops) = ops else {
         return dim("ops unavailable").into();
     };
     let mut spans = vec![dim("ops ")];
     spans.push(if ops["healthy"].as_bool() == Some(true) {
-        bold("healthy", Color::Green)
+        Span::raw("healthy")
     } else {
         Span::styled(
             " ALERT ",
@@ -700,13 +649,13 @@ fn ops_header(ops: Option<&Value>) -> Line<'static> {
         ("max tokens", "tokens_per_task", "max_tokens_spent", ""),
     ] {
         let signal = &ops["signals"][signal];
-        let color = match signal["healthy"].as_bool() {
-            Some(true) => Color::Green,
-            Some(false) => Color::Red,
-            None => Color::DarkGray,
-        };
         spans.push(dim(format!("   {label} ")));
-        spans.push(bold(format!("{}{unit}", num(signal, key)), color));
+        let value = format!("{}{unit}", num(signal, key));
+        spans.push(if signal["healthy"].as_bool() == Some(false) {
+            bold(value, Color::Red)
+        } else {
+            Span::raw(value)
+        });
     }
     Line::from(spans)
 }
@@ -745,28 +694,23 @@ fn footer(app: &App) -> Paragraph<'static> {
             ("q", "quit"),
         ],
     };
-    let mut color = Color::Blue;
     let mut spans = Vec::new();
     // The error goes first so a narrow terminal cuts the help, not the error.
     if let Some(error) = &app.error {
-        color = Color::Red;
-        spans.push(bold(format!("error: {error}   "), color));
+        spans.push(bold(format!("error: {error}   "), Color::Red));
     }
     for (key, action) in help {
-        spans.push(bold(*key, Color::Cyan));
-        spans.push(Span::raw(format!(" {action}   ")));
+        spans.push(strong(*key));
+        spans.push(dim(format!(" {action}   ")));
     }
-    Paragraph::new(Line::from(spans)).block(panel(bold("keys", color), color))
+    Paragraph::new(Line::from(spans)).block(panel("keys"))
 }
 
 /// Live output of every agent, tiled. Scrolls by row to keep the selection visible.
 fn draw_panes(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
     let agents = app.agents();
     if agents.is_empty() {
-        frame.render_widget(
-            Paragraph::new(dim("no agents")).block(panel("", Color::Blue)),
-            area,
-        );
+        frame.render_widget(Paragraph::new(dim("no agents")).block(panel("")), area);
         return;
     }
     let max_columns = usize::from(area.width / MIN_PANE_WIDTH).max(1);
@@ -804,17 +748,15 @@ fn draw_agent_pane(
     if app.flashing(&id) {
         status_style = status_style.add_modifier(Modifier::REVERSED | Modifier::BOLD);
     }
-    let mut block = panel(
-        Line::from(vec![
-            bold(format!(" {id} "), id_color(&id)),
-            Span::styled(format!("{status} "), status_style),
-        ]),
-        status_color(&status),
-    );
+    let mut block = panel(Line::from(vec![
+        // Reset, so the title does not take the border color.
+        bold(format!(" {id} "), Color::Reset),
+        Span::styled(format!("{status} "), status_style),
+    ]));
     if selected {
         block = block
             .border_type(BorderType::Thick)
-            .border_style(Style::default().fg(Color::Cyan));
+            .border_style(Style::default().fg(ACCENT));
     }
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -842,7 +784,7 @@ fn draw_live(
     transcripts: &Transcripts,
     area: Rect,
 ) {
-    let mut block = panel(pane_tabs(Pane::Live), Pane::Live.color());
+    let mut block = panel(pane_tabs(Pane::Live));
     let inner = block.inner(area);
     let height = usize::from(inner.height);
 
@@ -866,7 +808,7 @@ fn draw_live(
     if detail.scroll > 0 {
         block = block.title_bottom(bold(
             format!(" {} lines below, end to follow ", detail.scroll),
-            Color::Yellow,
+            ACCENT,
         ));
     }
     frame.render_widget(block, area);
@@ -875,26 +817,24 @@ fn draw_live(
 
 fn draw_prompt(frame: &mut ratatui::Frame<'_>, detail: &Detail, area: Rect) {
     let title = match &detail.notice {
-        Some((true, text)) => Line::from(bold(text.as_str(), Color::Green)),
+        Some((true, text)) => Line::from(strong(text.as_str())),
         Some((false, text)) => Line::from(bold(text.as_str(), Color::Red)),
         None => Line::from(vec![
             dim("prompt "),
-            bold(detail.agent_id.as_str(), id_color(&detail.agent_id)),
+            bold(detail.agent_id.as_str(), Color::Reset),
         ]),
     };
-    let border = match &detail.notice {
-        Some((false, _)) => Color::Red,
-        _ if detail.editing => Color::Cyan,
-        _ => Color::Blue,
-    };
-    let block = panel(title, border);
+    let mut block = panel(title);
+    if detail.editing {
+        block = block.border_style(Style::default().fg(ACCENT));
+    }
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if !detail.editing && detail.draft.is_empty() {
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 dim("press "),
-                bold("i", Color::Cyan),
+                strong("i"),
                 dim(" to write to this agent"),
             ])),
             inner,
@@ -916,9 +856,7 @@ fn draw_prompt(frame: &mut ratatui::Frame<'_>, detail: &Detail, area: Rect) {
         shown.push(ch);
     }
     frame.render_widget(
-        // Yellow, like sent prompts in the live output.
-        Paragraph::new(shown.iter().rev().collect::<String>())
-            .style(Style::default().fg(Color::Yellow)),
+        Paragraph::new(shown.iter().rev().collect::<String>()),
         inner,
     );
     if detail.editing {
@@ -950,24 +888,15 @@ fn draw_swarm(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
         }
         let last_run = str_field(&agent, "last_run_status");
         let name = str_field(&agent, "display_name");
-        let id_color = id_color(&id);
         Row::new(vec![
-            Cell::from(bold(id, id_color)),
+            Cell::from(strong(id)),
             Cell::from(status).style(style),
-            Cell::from(count(
-                num(&agent, "claimed_task_count"),
-                task_color("claimed"),
-            )),
-            Cell::from(count(num(&agent, "subscription_count"), Color::Cyan)),
-            Cell::from(colored(last_run.clone(), run_color(&last_run))),
-            Cell::from(colored(name, id_color)),
+            Cell::from(count(num(&agent, "claimed_task_count"))),
+            Cell::from(count(num(&agent, "subscription_count"))),
+            Cell::from(colored(last_run.clone(), outcome_color(&last_run))),
+            Cell::from(name),
         ])
     });
-
-    let mut legend = vec![bold("agents", Color::Blue)];
-    for status in ["waking", "working", "failed", "idle"] {
-        legend.push(colored(format!("  ● {status}"), status_color(status)));
-    }
 
     let table = Table::new(
         rows,
@@ -981,15 +910,12 @@ fn draw_swarm(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
         ],
     )
     .header(
-        Row::new(vec!["AGENT", "STATUS", "TASKS", "SUBS", "LAST RUN", "NAME"]).style(
-            Style::default()
-                .fg(Color::Blue)
-                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-        ),
+        Row::new(vec!["AGENT", "STATUS", "TASKS", "SUBS", "LAST RUN", "NAME"])
+            .style(Style::default().fg(Color::DarkGray)),
     )
-    .block(panel(legend, Color::Blue))
-    .highlight_symbol(bold("▶ ", Color::Cyan))
-    .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED));
+    .block(panel("agents"))
+    .highlight_symbol(bold("▶ ", ACCENT))
+    .row_highlight_style(Style::default().add_modifier(Modifier::BOLD));
 
     frame.render_stateful_widget(table, area, &mut app.table);
 }
@@ -1014,30 +940,26 @@ fn draw_detail(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
         .unwrap_or("idle");
     let id = view.agent_id.clone();
     let last_run = opt_field(detail, "last_run_status");
-    let id_color = id_color(&id);
     let summary = Paragraph::new(vec![
         Line::from(vec![
-            bold(id, id_color),
+            strong(id),
             Span::raw("  "),
             bold(status, status_color(status)),
         ]),
         Line::from(vec![
             dim("claimed "),
-            count(num(detail, "claimed_task_count"), task_color("claimed")),
+            count(num(detail, "claimed_task_count")),
             dim("   subscriptions "),
-            count(num(detail, "subscription_count"), Color::Cyan),
+            count(num(detail, "subscription_count")),
             dim(format!(
                 "   last run {} (",
                 opt_field(detail, "last_run_at")
             )),
-            colored(last_run.clone(), run_color(&last_run)),
+            colored(last_run.clone(), outcome_color(&last_run)),
             dim(")"),
         ]),
     ])
-    .block(panel(
-        bold("agent", status_color(status)),
-        status_color(status),
-    ));
+    .block(panel("agent"));
     frame.render_widget(summary, chunks[0]);
 
     draw_prompt(frame, view, chunks[2]);
@@ -1055,7 +977,7 @@ fn draw_detail(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
     frame.render_widget(
         Paragraph::new(body)
             .wrap(Wrap { trim: false })
-            .block(panel(pane_tabs(view.pane), view.pane.color())),
+            .block(panel(pane_tabs(view.pane))),
         chunks[1],
     );
 }
@@ -1074,14 +996,13 @@ fn render_tasks(value: Option<&Value>) -> Vec<Line<'static>> {
         .map(|task| {
             let status = str_field(task, "status");
             let thread = str_field(task, "thread_id");
-            let status_color = task_color(&status);
-            let thread_color = id_color(&thread);
+            let color = outcome_color(&status);
             Line::from(vec![
                 Span::raw(str_field(task, "id")),
                 Span::raw("  "),
-                bold(status, status_color),
+                bold(status, color),
                 dim("  thread "),
-                colored(thread, thread_color),
+                Span::raw(thread),
                 dim(format!("  lease {}", opt_field(task, "lease_until"))),
             ])
         })
@@ -1098,11 +1019,9 @@ fn render_posts(value: Option<&Value>) -> Vec<Line<'static>> {
         if !lines.is_empty() {
             lines.push(Line::default());
         }
-        let kind = str_field(post, "kind");
-        let color = kind_color(&kind);
         lines.push(Line::from(vec![
-            bold(format!("#{} ", num(post, "id")), Color::Cyan),
-            bold(kind, color),
+            dim(format!("#{} ", num(post, "id"))),
+            strong(str_field(post, "kind")),
             dim(format!("  {}", str_field(post, "created_at"))),
         ]));
         // A Line holds one row, so keep multi-line summaries split.
@@ -1123,13 +1042,11 @@ fn render_subscriptions(value: Option<&Value>) -> Vec<Line<'static>> {
     items
         .iter()
         .map(|item| {
-            let thread = str_field(item, "thread_id");
-            let color = id_color(&thread);
             Line::from(vec![
                 dim("thread "),
-                colored(thread, color),
+                Span::raw(str_field(item, "thread_id")),
                 dim("  last_read "),
-                count(num(item, "last_read"), Color::Cyan),
+                count(num(item, "last_read")),
             ])
         })
         .collect()
@@ -1144,7 +1061,7 @@ fn render_runs(value: Option<&Value>) -> Vec<Line<'static>> {
         .iter()
         .map(|run| {
             let status = str_field(run, "status");
-            let color = run_color(&status);
+            let color = outcome_color(&status);
             Line::from(vec![
                 dim(str_field(run, "created_at")),
                 Span::raw("  "),
@@ -1378,23 +1295,17 @@ mod tests {
     }
 
     #[test]
-    fn id_colors_are_stable_and_avoid_status_colors() {
-        for n in 0..100 {
-            let id = format!("agent-{n}");
-            assert_eq!(id_color(&id), id_color(&id));
-            assert!(![Color::Red, Color::Yellow, Color::Green].contains(&id_color(&id)));
-        }
-    }
-
-    #[test]
-    fn swarm_view_colors_ids_runs_and_errors() {
+    fn list_colors_only_status_and_failures() {
         let mut app = App::new();
-        app.snapshot = json!({"agents": [{
-            "id": "architecture", "status": "idle", "last_run_status": "succeeded"
-        }]});
+        app.snapshot = json!({"agents": [
+            {"id": "architecture", "status": "working", "last_run_status": "succeeded"},
+            {"id": "review", "status": "idle", "last_run_status": "failed"}
+        ]});
         app.error = Some("boom".to_owned());
-        assert_eq!(color_of(&mut app, "architecture"), id_color("architecture"));
-        assert_eq!(color_of(&mut app, "succeeded"), Color::Green);
+        assert_eq!(color_of(&mut app, "architecture"), Color::Reset);
+        assert_eq!(color_of(&mut app, "working   "), Color::Green);
+        assert_eq!(color_of(&mut app, "succeeded"), Color::DarkGray);
+        assert_eq!(color_of(&mut app, "failed   "), Color::Red);
         assert_eq!(color_of(&mut app, "error: boom"), Color::Red);
     }
 
@@ -1412,10 +1323,9 @@ mod tests {
         app.detail = Some(detail);
         assert_eq!(color_of(&mut app, "working  "), Color::Green);
         assert_eq!(color_of(&mut app, "t1  claimed"), Color::Reset);
-        assert_eq!(color_of(&mut app, "claimed  thread"), Color::Yellow);
-        assert_eq!(color_of(&mut app, "th1"), id_color("th1"));
+        assert_eq!(color_of(&mut app, "claimed  thread"), Color::Reset);
         app.detail.as_mut().expect("detail").pane = Pane::Posts;
-        assert_eq!(color_of(&mut app, "question"), Color::Magenta);
+        assert_eq!(color_of(&mut app, "question"), Color::Reset);
         color_of(&mut app, "│first ");
         color_of(&mut app, "│second ");
         app.detail.as_mut().expect("detail").pane = Pane::Runs;
@@ -1423,7 +1333,7 @@ mod tests {
     }
 
     #[test]
-    fn ops_signals_are_colored_by_their_own_health() {
+    fn only_unhealthy_ops_signals_are_red() {
         let mut app = app();
         app.ops = Some(json!({"healthy": false, "signals": {
             "outbox_age": {"healthy": true, "age_secs": 0},
@@ -1431,26 +1341,22 @@ mod tests {
             "expired_leases": {"healthy": false, "count": 7},
             "tokens_per_task": {"healthy": true, "max_tokens_spent": 42}
         }}));
-        assert_eq!(color_of(&mut app, "0s   dispatcher"), Color::Green);
+        assert_eq!(color_of(&mut app, "0s   dispatcher"), Color::Reset);
         assert_eq!(color_of(&mut app, "-s   expired"), Color::Red);
         assert_eq!(color_of(&mut app, "7   max"), Color::Red);
-        assert_eq!(color_of(&mut app, "42"), Color::Green);
-        assert_eq!(color_of(&mut app, "monitor"), Color::Red);
-        app.ops.as_mut().expect("ops")["healthy"] = json!(true);
-        assert_eq!(color_of(&mut app, "healthy"), Color::Green);
-        assert_eq!(color_of(&mut app, "monitor"), Color::Cyan);
+        assert_eq!(color_of(&mut app, "42"), Color::Reset);
     }
 
     #[test]
-    fn live_panes_and_prompt_use_the_shared_colors() {
+    fn live_panes_color_status_and_failed_prompts() {
         let mut app = app();
         press(&mut app, KeyCode::Char('v'));
-        assert_eq!(color_of(&mut app, "review"), id_color("review"));
+        assert_eq!(color_of(&mut app, "review"), Color::Reset);
         assert_eq!(color_of(&mut app, "waking ━"), Color::Yellow);
         press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Char('i'));
         type_text(&mut app, "hello");
-        assert_eq!(color_of(&mut app, "hello"), Color::Yellow);
+        assert_eq!(color_of(&mut app, "hello"), Color::Reset);
         let detail = app.detail.as_mut().expect("detail");
         detail.notice = Some((false, "not sent: nope".to_owned()));
         assert_eq!(color_of(&mut app, "not sent"), Color::Red);

@@ -13,7 +13,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState, Wrap};
 use serde_json::Value;
 
-use super::{KeyHelp, bold, colored, count, dim, id_color, kind_color, num, panel, str_field};
+use super::{ACCENT, KeyHelp, bold, count, dim, num, panel, str_field, strong};
 use crate::client::BoardClient;
 use crate::error::CliError;
 
@@ -214,28 +214,24 @@ impl Messages {
 
     fn draw_list(&mut self, frame: &mut Frame<'_>, area: Rect) {
         let title = Line::from(vec![
-            bold("messages  ", Color::Magenta),
-            count(self.posts.len().to_string(), Color::Cyan),
+            Span::raw("messages  "),
+            count(self.posts.len().to_string()),
             dim(if self.exhausted {
                 " total, newest first"
             } else {
                 " loaded, newest first, scroll down for older"
             }),
         ]);
-        let block = panel(title, Color::Magenta);
+        let block = panel(title);
         if self.posts.is_empty() {
             frame.render_widget(Paragraph::new(dim("no messages")).block(block), area);
             return;
         }
         let rows = self.posts.iter().map(|post| {
-            let kind = str_field(post, "kind");
-            let kind_color = kind_color(&kind);
-            let author = str_field(post, "author_id");
-            let author_color = id_color(&author);
             Row::new(vec![
                 Cell::from(dim(short_time(&str_field(post, "created_at")))),
-                Cell::from(bold(author, author_color)),
-                Cell::from(colored(kind, kind_color)),
+                Cell::from(str_field(post, "author_id")),
+                Cell::from(dim(str_field(post, "kind"))),
                 Cell::from(one_line(&str_field(post, "summary"))),
             ])
         });
@@ -249,60 +245,46 @@ impl Messages {
             ],
         )
         .header(
-            Row::new(vec!["TIME (UTC)", "AUTHOR", "KIND", "MESSAGE"]).style(
-                Style::default()
-                    .fg(Color::Magenta)
-                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-            ),
+            Row::new(vec!["TIME (UTC)", "AUTHOR", "KIND", "MESSAGE"])
+                .style(Style::default().fg(Color::DarkGray)),
         )
         .block(block)
-        .highlight_symbol(bold("▶ ", Color::Cyan))
-        .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED));
+        .highlight_symbol(bold("▶ ", ACCENT))
+        .row_highlight_style(Style::default().add_modifier(Modifier::BOLD));
         self.table.select(Some(self.selected));
         frame.render_stateful_widget(table, area, &mut self.table);
     }
 
     fn draw_message(&mut self, frame: &mut Frame<'_>, area: Rect) {
         let Some(post) = self.posts.get(self.selected) else {
-            let block = panel(dim("message"), Color::DarkGray);
+            let block = panel("message");
             frame.render_widget(block, area);
             return;
         };
-        let kind = str_field(post, "kind");
-        let kind_color = kind_color(&kind);
-        let author = str_field(post, "author_id");
-        let author_color = id_color(&author);
-        let thread = str_field(post, "thread_id");
-        let thread_color = id_color(&thread);
         let title = Line::from(vec![
-            bold(format!("message #{}", num(post, "id")), kind_color),
+            Span::raw(format!("message #{}", num(post, "id"))),
             dim(format!("  {} of {}", self.selected + 1, self.posts.len())),
         ]);
-        let block = panel(title, kind_color);
+        let block = panel(title);
         let inner = block.inner(area);
         let mut lines = vec![
             Line::from(vec![
-                bold(author, author_color),
+                strong(str_field(post, "author_id")),
                 Span::raw("  "),
-                bold(kind, kind_color),
+                Span::raw(str_field(post, "kind")),
                 dim(format!("  {}", str_field(post, "created_at"))),
             ]),
             Line::from(vec![
                 dim("thread "),
-                colored(thread, thread_color),
+                Span::raw(str_field(post, "thread_id")),
                 dim("  hop "),
-                count(num(post, "hop_count"), Color::Cyan),
+                count(num(post, "hop_count")),
             ]),
         ];
         if let Some(url) = post.get("artifact_url").and_then(Value::as_str) {
             lines.push(Line::from(vec![
                 dim("artifact "),
-                Span::styled(
-                    url.to_owned(),
-                    Style::default()
-                        .fg(Color::Blue)
-                        .add_modifier(Modifier::UNDERLINED),
-                ),
+                Span::raw(url.to_owned()),
             ]));
         }
         lines.push(Line::default());
@@ -463,25 +445,5 @@ mod tests {
         assert!(!render(&mut messages).contains("the end"));
         messages.handle_key(KeyCode::End);
         assert!(render(&mut messages).contains("the end"));
-    }
-
-    #[test]
-    fn authors_threads_and_kinds_use_the_shared_colors() {
-        let mut messages = Messages::default();
-        messages.refresh(board(1)).expect("refresh");
-        messages.handle_key(KeyCode::Enter);
-        let mut terminal = Terminal::new(TestBackend::new(100, 24)).expect("test terminal");
-        terminal
-            .draw(|frame| messages.draw(frame, frame.area()))
-            .expect("draw messages");
-        let buffer = terminal.backend().buffer();
-        assert_eq!(buffer[(0, 0)].fg, kind_color("finding"), "border");
-        assert_eq!(buffer[(1, 1)].fg, id_color("scout"), "author");
-        assert_eq!(buffer[(8, 1)].fg, kind_color("finding"), "kind");
-        assert_eq!(
-            buffer[(8, 2)].fg,
-            id_color("11111111-1111-4111-8111-111111111111"),
-            "thread"
-        );
     }
 }

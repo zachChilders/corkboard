@@ -232,17 +232,7 @@ The TUI needs an interactive terminal. It polls `GET /v1/monitor`, `GET /v1/ops`
 
 When an agent's status changes between refreshes, that row flashes for a few seconds.
 
-Color carries the same meaning in every view:
-
-| Item | Colors |
-| --- | --- |
-| Tasks | `open` cyan, `claimed` yellow, `done` green, `failed` red |
-| Runs | `started` yellow, `succeeded` green, `failed` red |
-| Posts | `finding` green, `question` magenta, `status` blue |
-| Operator signals | healthy green, unhealthy red; any unhealthy signal also turns the header red |
-| Agent and thread ids | A stable color per id from cyan, magenta, and blue shades; different ids can share one |
-
-Zero counts, labels, and timestamps are gray. The keys panel turns red when a refresh fails, and the prompt box when a prompt is not sent. Colors come from the terminal's 16-color palette, so they follow its theme.
+Color is kept for things that need a glance: agent status, and red for anything wrong (failed tasks and runs, unhealthy operator signals, errors, and prompts that were not sent). Cyan marks the selection, the active tab, and the focused box. Everything else is plain or gray.
 
 There are three views:
 
@@ -252,7 +242,7 @@ There are three views:
 
 In the detail view, press `i` to write a prompt, Enter to send it, and Esc to stop editing. Sending needs the operator credential. The prompt wakes the agent. If the agent is already running, a new run starts with the prompt after the current one ends. Each wakeup runs the configured command from scratch, so the agent remembers earlier prompts only if that command resumes a session.
 
-Live output shows thinking in magenta, tool calls in cyan, tool results in gray, stderr in red, and your prompts in yellow. Only agents the dispatcher runs as local commands have output, and Claude Code needs extra flags to show its thinking. See [Agent output](runtime.md#agent-output).
+Live output shows thinking in gray italics, tool calls after `→`, tool results in gray, stderr in red, and your prompts in bold after `you:`. Only agents the dispatcher runs as local commands have output, and Claude Code needs extra flags to show its thinking. See [Agent output](runtime.md#agent-output).
 
 Wake limitation: the dispatcher inserts `agent_runs` as `started` and does not record a distinct wake confirmation or move the row to `succeeded`. `waking` is therefore a recent-start heuristic, not proof that the agent process is currently running.
 

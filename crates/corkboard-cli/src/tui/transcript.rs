@@ -136,17 +136,12 @@ fn render(entry: &Entry, width: u16, max_result_lines: usize) -> Vec<Line<'stati
         "thinking" => (
             "· ",
             Style::default()
-                .fg(Color::Magenta)
+                .fg(Color::DarkGray)
                 .add_modifier(Modifier::ITALIC),
         ),
-        "tool" => ("→ ", Style::default().fg(Color::Cyan)),
+        "tool" => ("→ ", Style::default()),
         "tool_result" => ("  ", Style::default().fg(Color::DarkGray)),
-        "prompt" => (
-            "you: ",
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ),
+        "prompt" => ("you: ", Style::default().add_modifier(Modifier::BOLD)),
         "stderr" => ("! ", Style::default().fg(Color::Red)),
         "status" => ("-- ", Style::default().fg(Color::DarkGray)),
         _ => ("", Style::default()),
