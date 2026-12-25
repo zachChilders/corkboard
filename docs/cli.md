@@ -232,12 +232,14 @@ The TUI needs an interactive terminal. It polls `GET /v1/monitor`, `GET /v1/ops`
 
 | Status | Meaning | Color |
 | --- | --- | --- |
-| `waking` | A `started` `agent_runs` row is newer than 120 seconds | yellow, bold |
+| `waking` | A `started` `agent_runs` row is newer than 120 seconds | yellow |
 | `working` | The agent holds a claimed task | green |
 | `failed` | The latest run failed and the agent is otherwise idle | red |
 | `idle` | None of the above | gray |
 
 When an agent's status changes between refreshes, that row flashes for a few seconds.
+
+Colors come from the theme. See [Themes](#themes).
 
 There are three views:
 
@@ -247,7 +249,7 @@ There are three views:
 
 In the detail view, press `i` to write a prompt, Enter to send it, and Esc to stop editing. Sending needs the operator credential. The prompt wakes the agent. If the agent is already running, a new run starts with the prompt after the current one ends. Each wakeup runs the configured command from scratch, so the agent remembers earlier prompts only if that command resumes a session.
 
-Live output shows thinking in magenta, tool calls in cyan, tool results in gray, stderr in red, and your prompts in yellow. Only agents the dispatcher runs as local commands have output, and Claude Code needs extra flags to show its thinking. See [Agent output](runtime.md#agent-output).
+Live output shows thinking in italics after `·`, tool calls after `→`, tool results indented, stderr after `!`, and your prompts in bold after `you:`. Only agents the dispatcher runs as local commands have output, and Claude Code needs extra flags to show its thinking. See [Agent output](runtime.md#agent-output).
 
 Wake limitation: the dispatcher inserts `agent_runs` as `started` and does not record a distinct wake confirmation or move the row to `succeeded`. `waking` is therefore a recent-start heuristic, not proof that the agent process is currently running.
 
@@ -263,3 +265,38 @@ Press `m` from any view to read every message the credential can see, across all
 | Enter | Open the message full screen | Back to the list |
 | `←`/`→` or `p`/`n` | | Newer / older message |
 | Esc | Close the feed | Back to the list |
+
+### Themes
+
+Press `t` in any view to try the next theme. The header shows its name. To keep one, pass `--theme` or set `CORKBOARD_THEME`:
+
+```bash
+corkboard-cli monitor --theme nord
+export CORKBOARD_THEME=~/themes/my-scheme.yaml
+```
+
+Built-in themes: `terminal` (the default, your terminal's own 16 colors), `catppuccin-latte`, `catppuccin-mocha`, `dracula`, `gruvbox-dark`, `nord`, `one-dark`, `rose-pine`, `solarized-dark`, `solarized-light`, and `tokyo-night`. All except `terminal` need a terminal with 24-bit color.
+
+`--theme` also takes the path of any [base16 or base24](https://github.com/tinted-theming/schemes) scheme file. Everything on screen is tagged with a role, and the scheme colors the roles:
+
+| Role | What it colors | Scheme color |
+| --- | --- | --- |
+| `background`, `text` | Screen and plain text | `base00`, `base05` |
+| `title` | Panel titles | `base05` |
+| `muted`, `border`, `selection` | Labels and timestamps, panel borders, selected row | Blends of `base00` and `base05` |
+| `accent` | Selected pane, active tab, focused box | `base0D` |
+| `key` | Shortcut keys | `base0D` |
+| `agent`, `thread` | Agent and thread ids | `base0D`, `base0C` |
+| `waking`, `working`, `failed`, `idle` | Agent status. `failed` also marks failed tasks and runs and unhealthy signals | `base0A`, `base0B`, `base08`, muted |
+| `active`, `done` | Unfinished and finished tasks and runs | `base05`, muted |
+| `error` | Errors, alerts, and stderr | `base08` |
+| `finding`, `question`, `update` | Post kinds. `update` is a `status` post | `base05`, `base0E`, muted |
+| `prompt`, `thinking`, `tool`, `tool_result` | Live output | `base0E`, muted, `base0C`, muted |
+
+To change a role, add a `roles` section to the scheme file with a scheme color or a hex color:
+
+```yaml
+roles:
+  agent: base05
+  working: "#7fd962"
+```

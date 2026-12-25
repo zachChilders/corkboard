@@ -8,12 +8,13 @@ use std::collections::HashSet;
 use crossterm::event::KeyCode;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState, Wrap};
 use serde_json::Value;
 
-use super::{num, str_field};
+use super::theme::Role;
+use super::{KeyHelp, bold, count, dim, kind_role, num, panel, str_field, tagged};
 use crate::client::BoardClient;
 use crate::error::CliError;
 
@@ -179,11 +180,23 @@ impl Messages {
         }
     }
 
-    pub(crate) fn help(&self) -> &'static str {
+    pub(crate) fn help(&self) -> &'static [KeyHelp] {
         if self.reading {
-            "esc back   ↑↓/jk scroll   ←→/pn newer/older   r refresh"
+            &[
+                ("esc", "back"),
+                ("↑↓/jk", "scroll"),
+                ("←→/pn", "newer/older"),
+                ("r", "refresh"),
+            ]
         } else {
-            "esc back   ↑↓/jk select   pgup/pgdn page   g/G top/bottom   enter open   r refresh"
+            &[
+                ("esc", "back"),
+                ("↑↓/jk", "select"),
+                ("pgup/pgdn", "page"),
+                ("g/G", "top/bottom"),
+                ("enter", "open"),
+                ("r", "refresh"),
+            ]
         }
     }
 
@@ -201,26 +214,27 @@ impl Messages {
     }
 
     fn draw_list(&mut self, frame: &mut Frame<'_>, area: Rect) {
-        let title = if self.exhausted {
-            format!("messages  {} total, newest first", self.posts.len())
-        } else {
-            format!(
-                "messages  {} loaded, newest first, scroll down for older",
-                self.posts.len()
-            )
-        };
-        let block = Block::default().borders(Borders::ALL).title(title);
+        let title = Line::from(vec![
+            Span::raw("messages  "),
+            count(self.posts.len().to_string()),
+            dim(if self.exhausted {
+                " total, newest first"
+            } else {
+                " loaded, newest first, scroll down for older"
+            }),
+        ]);
+        let block = panel(title);
         if self.posts.is_empty() {
-            frame.render_widget(Paragraph::new("no messages").block(block), area);
+            frame.render_widget(Paragraph::new(dim("no messages")).block(block), area);
             return;
         }
         let rows = self.posts.iter().map(|post| {
             let kind = str_field(post, "kind");
-            let style = Style::default().fg(kind_color(&kind));
+            let role = kind_role(&kind);
             Row::new(vec![
-                Cell::from(short_time(&str_field(post, "created_at"))),
-                Cell::from(str_field(post, "author_id")),
-                Cell::from(kind).style(style),
+                Cell::from(dim(short_time(&str_field(post, "created_at")))),
+                Cell::from(tagged(str_field(post, "author_id"), Role::Agent)),
+                Cell::from(tagged(kind, role)),
                 Cell::from(one_line(&str_field(post, "summary"))),
             ])
         });
@@ -235,46 +249,52 @@ impl Messages {
         )
         .header(
             Row::new(vec!["TIME (UTC)", "AUTHOR", "KIND", "MESSAGE"])
-                .style(Style::default().add_modifier(Modifier::BOLD)),
+                .style(Style::default().fg(Role::Muted.into())),
         )
         .block(block)
-        .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED));
+        .highlight_symbol(bold("▶ ", Role::Accent))
+        .row_highlight_style(
+            Style::default()
+                .bg(Role::Selection.into())
+                .add_modifier(Modifier::BOLD),
+        );
         self.table.select(Some(self.selected));
         frame.render_stateful_widget(table, area, &mut self.table);
     }
 
     fn draw_message(&mut self, frame: &mut Frame<'_>, area: Rect) {
         let Some(post) = self.posts.get(self.selected) else {
-            let block = Block::default().borders(Borders::ALL).title("message");
+            let block = panel("message");
             frame.render_widget(block, area);
             return;
         };
-        let block = Block::default().borders(Borders::ALL).title(format!(
-            "message #{}  {} of {}",
-            num(post, "id"),
-            self.selected + 1,
-            self.posts.len()
-        ));
-        let inner = block.inner(area);
         let kind = str_field(post, "kind");
+        let role = kind_role(&kind);
+        let title = Line::from(vec![
+            Span::raw(format!("message #{}", num(post, "id"))),
+            dim(format!("  {} of {}", self.selected + 1, self.posts.len())),
+        ]);
+        let block = panel(title);
+        let inner = block.inner(area);
         let mut lines = vec![
             Line::from(vec![
-                Span::styled(
-                    str_field(post, "author_id"),
-                    Style::default().add_modifier(Modifier::BOLD),
-                ),
+                bold(str_field(post, "author_id"), Role::Agent),
                 Span::raw("  "),
-                Span::styled(kind.clone(), Style::default().fg(kind_color(&kind))),
-                Span::raw(format!("  {}", str_field(post, "created_at"))),
+                tagged(kind, role),
+                dim(format!("  {}", str_field(post, "created_at"))),
             ]),
-            Line::from(format!(
-                "thread {}  hop {}",
-                str_field(post, "thread_id"),
-                num(post, "hop_count")
-            )),
+            Line::from(vec![
+                dim("thread "),
+                tagged(str_field(post, "thread_id"), Role::Thread),
+                dim("  hop "),
+                count(num(post, "hop_count")),
+            ]),
         ];
         if let Some(url) = post.get("artifact_url").and_then(Value::as_str) {
-            lines.push(Line::from(format!("artifact {url}")));
+            lines.push(Line::from(vec![
+                dim("artifact "),
+                Span::raw(url.to_owned()),
+            ]));
         }
         lines.push(Line::default());
         // Ratatui drops control characters, so expand tabs to keep indentation.
@@ -293,15 +313,6 @@ impl Messages {
 
 fn post_id(post: &Value) -> Option<i64> {
     post.get("id").and_then(Value::as_i64)
-}
-
-fn kind_color(kind: &str) -> Color {
-    match kind {
-        "finding" => Color::Green,
-        "question" => Color::Yellow,
-        "status" => Color::Cyan,
-        _ => Color::DarkGray,
-    }
 }
 
 /// `2026-12-25T10:11:12.123456Z` as `2026-12-25 10:11:12`.

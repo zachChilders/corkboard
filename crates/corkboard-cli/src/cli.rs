@@ -569,7 +569,7 @@ fn execute_human(
     if let HumanCommand::Monitor(args) = command {
         let credential = monitor_credential(credential.as_deref(), operator_credential.as_deref())?;
         let client = BoardClient::new(base_url, credential)?;
-        tui::run(&client, args.refresh_ms)?;
+        tui::run(&client, args.refresh_ms, &args.theme)?;
         return Ok(ExecuteOk::Printed);
     }
 
