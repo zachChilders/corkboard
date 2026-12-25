@@ -191,6 +191,8 @@ Environment:
   CORKBOARD_BIND                 API bind address, default 127.0.0.1:8080
   CORKBOARD_OPERATOR_CREDENTIAL  Optional operator bearer credential for board-wide monitor reads
   CORKBOARD_SWEEP_INTERVAL_SECS  Sweeper interval, 10 to 30 seconds, default 15
+  CORKBOARD_WAKE_COMMANDS        Commands that start local agents (JSON)
+  CORKBOARD_WAKE_WEBHOOKS        Grok Bot routine webhooks (JSON)
 
 The default `all` mode starts a single relay. Do not run a second relay
 alongside it. See docs/runtime.md.

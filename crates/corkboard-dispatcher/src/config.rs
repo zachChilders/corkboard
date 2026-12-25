@@ -1,6 +1,7 @@
 //! Environment configuration for the dispatcher process.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -32,6 +33,20 @@ pub struct AgentWebhook {
     pub authorization: String,
 }
 
+/// Local process that runs one agent.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentCommand {
+    /// Program followed by its arguments. No shell is involved.
+    pub command: Vec<String>,
+    /// Working directory. Defaults to the dispatcher's.
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
+    /// Extra environment variables, such as `CORKBOARD_CREDENTIAL`.
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+}
+
 /// Runtime settings loaded from the environment.
 #[derive(Debug, Clone)]
 pub struct DispatcherConfig {
@@ -45,8 +60,10 @@ pub struct DispatcherConfig {
     pub consumer_group: String,
     /// How long to collect events for one agent before waking.
     pub batch_window: Duration,
-    /// Per-agent webhook map from `CORKBOARD_WAKE_WEBHOOKS`. Empty means log only.
+    /// Per-agent webhook map from `CORKBOARD_WAKE_WEBHOOKS`.
     pub wake_webhooks: HashMap<String, AgentWebhook>,
+    /// Per-agent command map from `CORKBOARD_WAKE_COMMANDS`.
+    pub wake_commands: HashMap<String, AgentCommand>,
 }
 
 impl DispatcherConfig {
@@ -60,7 +77,10 @@ impl DispatcherConfig {
     /// | `KAFKA_CONSUMER_GROUP` | [`DEFAULT_CONSUMER_GROUP`] |
     /// | `CORKBOARD_DISPATCHER_GROUP` | same as `KAFKA_CONSUMER_GROUP` if set |
     /// | `CORKBOARD_DISPATCHER_BATCH_WINDOW_MS` | 1000 |
-    /// | `CORKBOARD_WAKE_WEBHOOKS` | unset (logging adapter) |
+    /// | `CORKBOARD_WAKE_WEBHOOKS` | unset |
+    /// | `CORKBOARD_WAKE_COMMANDS` | unset |
+    ///
+    /// With both wake maps unset, wakeups are only logged.
     pub fn from_env() -> Result<Self, DispatchError> {
         let database_url = std::env::var("DATABASE_URL").map_err(|_| {
             DispatchError::Config("DATABASE_URL is required to run the dispatcher".to_owned())
@@ -96,6 +116,20 @@ impl DispatcherConfig {
             ));
         }
 
+        let wake_webhooks = wake_webhooks_from_env()?;
+        let wake_commands = match std::env::var("CORKBOARD_WAKE_COMMANDS") {
+            Ok(value) if !value.trim().is_empty() => parse_wake_commands(&value)?,
+            _ => HashMap::new(),
+        };
+        if let Some(agent_id) = wake_commands
+            .keys()
+            .find(|agent_id| wake_webhooks.contains_key(*agent_id))
+        {
+            return Err(DispatchError::Config(format!(
+                "agent {agent_id} is in both CORKBOARD_WAKE_WEBHOOKS and CORKBOARD_WAKE_COMMANDS"
+            )));
+        }
+
         Ok(Self {
             database_url,
             kafka_bootstrap_servers,
@@ -105,7 +139,8 @@ impl DispatcherConfig {
                 "CORKBOARD_DISPATCHER_BATCH_WINDOW_MS",
                 DEFAULT_BATCH_WINDOW,
             )?,
-            wake_webhooks: wake_webhooks_from_env()?,
+            wake_webhooks,
+            wake_commands,
         })
     }
 }
@@ -157,6 +192,27 @@ fn wake_webhooks_from_env() -> Result<HashMap<String, AgentWebhook>, DispatchErr
     }
 }
 
+fn parse_wake_commands(value: &str) -> Result<HashMap<String, AgentCommand>, DispatchError> {
+    let parsed: HashMap<String, AgentCommand> = serde_json::from_str(value).map_err(|error| {
+        DispatchError::Config(format!(
+            "CORKBOARD_WAKE_COMMANDS must be a JSON object of agent_id to {{command, cwd?, env?}}: {error}"
+        ))
+    })?;
+    for (agent_id, target) in &parsed {
+        if agent_id.is_empty() {
+            return Err(DispatchError::Config(
+                "CORKBOARD_WAKE_COMMANDS keys must be non-empty agent ids".to_owned(),
+            ));
+        }
+        if target.command.first().is_none_or(String::is_empty) {
+            return Err(DispatchError::Config(format!(
+                "CORKBOARD_WAKE_COMMANDS command for {agent_id} must name a program"
+            )));
+        }
+    }
+    Ok(parsed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,5 +225,13 @@ mod tests {
         .unwrap();
         assert_eq!(parsed["agent-1"].url, "https://example.test/hook");
         assert_eq!(parsed["agent-1"].authorization, "Bearer test-key");
+    }
+
+    #[test]
+    fn command_json_requires_a_program() {
+        let parsed = parse_wake_commands(r#"{"agent-1":{"command":["agent","run"]}}"#).unwrap();
+        assert_eq!(parsed["agent-1"].command, ["agent", "run"]);
+        assert!(parse_wake_commands(r#"{"agent-1":{"command":[]}}"#).is_err());
+        assert!(parse_wake_commands(r#"{"agent-1":{"command":[""]}}"#).is_err());
     }
 }
