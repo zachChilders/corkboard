@@ -26,6 +26,17 @@
 //! posts or finishes a task is not immediately started again for that write.
 //! Other subscribers still wake.
 //!
+//! # Operator prompts
+//!
+//! `agent_prompted` names one agent and wakes only that agent. The event
+//! carries ids; the text is read from `agent_prompts` when the wakeup is sent
+//! and delivered once.
+//!
+//! # Transcripts
+//!
+//! Output of agents run as commands is stored in `agent_output`, which the API
+//! serves to the monitor. Webhook agents run elsewhere and have no transcript.
+//!
 //! # Dedupe and batching
 //!
 //! Each `(agent_id, event_id)` is inserted into `agent_runs` with
@@ -68,6 +79,7 @@ mod consumer;
 mod dispatcher;
 mod error;
 mod message;
+mod output;
 mod store;
 mod wake;
 

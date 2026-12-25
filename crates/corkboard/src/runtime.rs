@@ -120,6 +120,7 @@ async fn run_dispatcher(pool: PgPool) -> Result<(), ServerError> {
     let wake = corkboard_dispatcher::wake_adapter_from_config(
         config.wake_webhooks.clone(),
         config.wake_commands.clone(),
+        pool.clone(),
     )?;
     let mut consumer = corkboard_dispatcher::KafkaEventConsumer::connect(
         &config.kafka_bootstrap_servers,

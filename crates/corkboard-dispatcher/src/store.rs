@@ -57,6 +57,31 @@ pub async fn started_runs(pool: &PgPool) -> Result<Vec<(String, Uuid)>, sqlx::Er
     .await
 }
 
+/// Prompts among `event_ids` that no wakeup has carried yet, oldest first.
+pub async fn undelivered_prompts(
+    pool: &PgPool,
+    event_ids: &[Uuid],
+) -> Result<Vec<(Uuid, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, body
+         FROM agent_prompts
+         WHERE id = ANY($1) AND delivered_at IS NULL
+         ORDER BY created_at, id",
+    )
+    .bind(event_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Record that a wakeup carrying these prompts was accepted.
+pub async fn mark_prompts_delivered(pool: &PgPool, ids: &[Uuid]) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE agent_prompts SET delivered_at = now() WHERE id = ANY($1)")
+        .bind(ids)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Record dispatcher heartbeat and Kafka consumer lag for operator reads.
 pub async fn record_progress(
     pool: &PgPool,
