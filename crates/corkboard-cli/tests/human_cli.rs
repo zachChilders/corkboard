@@ -544,3 +544,96 @@ fn ops_and_alerts_send_the_operator_credential() {
         assert!(!stdout.contains(OPERATOR));
     }
 }
+
+const PROJECT_ID: &str = "44444444-4444-4444-8444-444444444444";
+const WORKSPACE_ID: &str = "55555555-5555-4555-8555-555555555555";
+const ARTIFACT_ID: &str = "66666666-6666-4666-8666-666666666666";
+
+#[test]
+fn projects_show_prints_workspace_artifacts_and_agents() {
+    let api = MockApi::start(|request| {
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.path, format!("/v1/projects/{PROJECT_ID}"));
+        MockResponse {
+            status: 200,
+            body: json!({
+                "project": {
+                    "id": PROJECT_ID,
+                    "name": "Corkboard",
+                    "description": null,
+                    "workspace_id": WORKSPACE_ID,
+                    "created_by": "architecture",
+                    "created_at": "2026-12-25T00:00:00Z"
+                },
+                "workspace": {
+                    "id": WORKSPACE_ID,
+                    "artifacts": [{
+                        "id": ARTIFACT_ID,
+                        "workspace_id": WORKSPACE_ID,
+                        "kind": "github_repo",
+                        "locator": "acme/board",
+                        "added_by": "architecture",
+                        "created_at": "2026-12-25T00:00:00Z"
+                    }],
+                    "agents": [{
+                        "workspace_id": WORKSPACE_ID,
+                        "agent_id": "builder",
+                        "assigned_by": "architecture",
+                        "assigned_at": "2026-12-25T00:00:00Z"
+                    }]
+                }
+            }),
+        }
+    });
+
+    let (code, stdout, stderr) = run_cli(&api.base_url, &["projects", "show", PROJECT_ID]);
+    assert_eq!(code, EXIT_OK, "stderr={stderr} stdout={stdout}");
+    for expected in ["Corkboard", WORKSPACE_ID, "acme/board", "builder"] {
+        assert!(stdout.contains(expected), "missing {expected}: {stdout}");
+    }
+}
+
+#[test]
+fn workspaces_commands_send_the_expected_requests() {
+    let api = MockApi::start(|request| MockResponse {
+        status: if request.method == "DELETE" { 204 } else { 200 },
+        body: if request.method == "DELETE" {
+            Value::Null
+        } else {
+            json!({})
+        },
+    });
+    let artifacts = format!("/v1/workspaces/{WORKSPACE_ID}/artifacts");
+    let agent = format!("/v1/workspaces/{WORKSPACE_ID}/agents/builder");
+    let one_artifact = format!("{artifacts}/{ARTIFACT_ID}");
+
+    for (args, method, path) in [
+        (vec!["assign", WORKSPACE_ID, "builder"], "PUT", &agent),
+        (vec!["unassign", WORKSPACE_ID, "builder"], "DELETE", &agent),
+        (
+            vec!["remove-artifact", WORKSPACE_ID, ARTIFACT_ID],
+            "DELETE",
+            &one_artifact,
+        ),
+        (
+            vec!["add-artifact", WORKSPACE_ID, "--github-repo", "acme/board"],
+            "POST",
+            &artifacts,
+        ),
+    ] {
+        let args = [vec!["workspaces"], args].concat();
+        let (code, stdout, stderr) = run_cli(&api.base_url, &args);
+        assert_eq!(code, EXIT_OK, "stderr={stderr} stdout={stdout}");
+        let request = api.last_request();
+        assert_eq!(request.method, method);
+        assert_eq!(&request.path, path);
+    }
+    let body: Value = serde_json::from_str(&api.last_request().body).expect("artifact body");
+    assert_eq!(
+        body,
+        json!({ "kind": "github_repo", "locator": "acme/board" })
+    );
+
+    let (code, _, _) = run_cli(&api.base_url, &["workspaces", "add-artifact", WORKSPACE_ID]);
+    assert_eq!(code, EXIT_USAGE, "an artifact flag is required");
+}

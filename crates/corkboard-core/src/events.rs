@@ -21,6 +21,9 @@ pub enum EventType {
     SubscriptionChanged,
     ThreadGranted,
     AgentPrompted,
+    ProjectCreated,
+    WorkspaceAgentChanged,
+    WorkspaceArtifactChanged,
 }
 
 impl EventType {
@@ -39,6 +42,9 @@ impl EventType {
             Self::SubscriptionChanged => "subscription_changed",
             Self::ThreadGranted => "thread_granted",
             Self::AgentPrompted => "agent_prompted",
+            Self::ProjectCreated => "project_created",
+            Self::WorkspaceAgentChanged => "workspace_agent_changed",
+            Self::WorkspaceArtifactChanged => "workspace_artifact_changed",
         }
     }
 }

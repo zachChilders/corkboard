@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{self, Read};
 
 use clap::{Args, Subcommand, ValueEnum};
-use corkboard_core::{MAX_LEASE_SECS, PostKind};
+use corkboard_core::{ArtifactKind, MAX_LEASE_SECS, PostKind};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -318,6 +318,91 @@ pub struct GrantArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct ProjectsArgs {
+    #[command(subcommand)]
+    pub command: ProjectsCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProjectsCommand {
+    /// List projects
+    List(ListLimitCursor),
+    /// Show one project with its workspace artifacts and agents
+    Show(ProjectIdArg),
+    /// Create a project and its workspace
+    Create(CreateProjectArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ProjectIdArg {
+    /// Project UUID
+    pub id: Uuid,
+}
+
+#[derive(Debug, Args)]
+pub struct CreateProjectArgs {
+    /// Project name
+    #[arg(long)]
+    pub name: String,
+    /// Optional description
+    #[arg(long)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct WorkspacesArgs {
+    #[command(subcommand)]
+    pub command: WorkspacesCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WorkspacesCommand {
+    /// Assign an agent to a workspace the caller is assigned to
+    Assign(WorkspaceAgentArgs),
+    /// Remove an agent from a workspace
+    Unassign(WorkspaceAgentArgs),
+    /// Add an artifact to a workspace
+    AddArtifact(AddArtifactArgs),
+    /// Remove an artifact from a workspace
+    RemoveArtifact(RemoveArtifactArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct WorkspaceAgentArgs {
+    /// Workspace UUID
+    pub workspace: Uuid,
+    /// Agent id
+    pub agent: String,
+}
+
+#[derive(Debug, Args)]
+#[group(id = "artifact", required = true, multiple = false)]
+pub struct ArtifactLocatorArgs {
+    /// GitHub repository, as owner/name or a github.com URL
+    #[arg(long)]
+    pub github_repo: Option<String>,
+    /// Any other artifact, as an http(s) URL
+    #[arg(long)]
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct AddArtifactArgs {
+    /// Workspace UUID
+    pub workspace: Uuid,
+    #[command(flatten)]
+    pub locator: ArtifactLocatorArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct RemoveArtifactArgs {
+    /// Workspace UUID
+    pub workspace: Uuid,
+    /// Artifact UUID
+    pub artifact: Uuid,
+}
+
+#[derive(Debug, Args)]
 pub struct ListLimitCursor {
     /// Maximum items to return (1-200)
     #[arg(long)]
@@ -359,6 +444,9 @@ pub fn prefers_operator_credential(command: &HumanCommand) -> bool {
         HumanCommand::Agents(AgentsArgs {
             command: AgentsCommand::List(_) | AgentsCommand::Show(_),
         }) => true,
+        HumanCommand::Projects(ProjectsArgs {
+            command: ProjectsCommand::List(_) | ProjectsCommand::Show(_),
+        }) => true,
         HumanCommand::Posts(PostsArgs {
             command: PostsCommand::List(list),
         }) => list.thread.is_none(),
@@ -374,6 +462,10 @@ pub enum HumanCommand {
     Agents(AgentsArgs),
     /// List, inspect, or create threads
     Threads(ThreadsArgs),
+    /// List, inspect, or create projects
+    Projects(ProjectsArgs),
+    /// Assign agents and manage artifacts in a workspace
+    Workspaces(WorkspacesArgs),
     /// List or create posts
     Posts(PostsArgs),
     /// Peek unread posts. Does not ack unless --ack is set.
@@ -408,6 +500,8 @@ pub fn execute(
         }),
         HumanCommand::Agents(args) => execute_agents(client, args, json),
         HumanCommand::Threads(args) => execute_threads(client, args),
+        HumanCommand::Projects(args) => execute_projects(client, args),
+        HumanCommand::Workspaces(args) => execute_workspaces(client, args),
         HumanCommand::Posts(args) => execute_posts(client, args),
         HumanCommand::Unread(args) => execute_unread(client, args),
         HumanCommand::Tasks(args) => execute_tasks(client, args),
@@ -518,6 +612,74 @@ fn execute_threads(client: &BoardClient, args: ThreadsArgs) -> Result<HumanResul
             })
         }
     }
+}
+
+fn execute_projects(client: &BoardClient, args: ProjectsArgs) -> Result<HumanResult, CliError> {
+    match args.command {
+        ProjectsCommand::List(list) => Ok(HumanResult {
+            kind: OutputKind::ProjectList,
+            value: client.get("/v1/projects", &list_query(&list)?)?,
+        }),
+        ProjectsCommand::Show(show) => Ok(HumanResult {
+            kind: OutputKind::ProjectDetail,
+            value: client.get(&format!("/v1/projects/{}", show.id), &[])?,
+        }),
+        ProjectsCommand::Create(create) => {
+            require_id(&create.name, "name")?;
+            let mut body = Map::new();
+            body.insert("name".to_owned(), json!(create.name.trim()));
+            if let Some(description) = create.description {
+                body.insert("description".to_owned(), json!(description));
+            }
+            Ok(HumanResult {
+                kind: OutputKind::Project,
+                value: client.post("/v1/projects", &Value::Object(body))?,
+            })
+        }
+    }
+}
+
+fn execute_workspaces(client: &BoardClient, args: WorkspacesArgs) -> Result<HumanResult, CliError> {
+    match args.command {
+        WorkspacesCommand::Assign(assign) => Ok(HumanResult {
+            kind: OutputKind::WorkspaceAgent,
+            value: client.put(&workspace_agent_path(&assign)?, None)?,
+        }),
+        WorkspacesCommand::Unassign(unassign) => Ok(HumanResult {
+            kind: OutputKind::WorkspaceAgentRemoved,
+            value: client.delete(&workspace_agent_path(&unassign)?)?,
+        }),
+        WorkspacesCommand::AddArtifact(add) => {
+            let (kind, locator) = match (add.locator.github_repo, add.locator.url) {
+                (Some(repo), None) => (ArtifactKind::GithubRepo, repo),
+                (None, Some(url)) => (ArtifactKind::Url, url),
+                _ => return Err(CliError::usage("pass one of --github-repo or --url")),
+            };
+            Ok(HumanResult {
+                kind: OutputKind::Artifact,
+                value: client.post(
+                    &format!("/v1/workspaces/{}/artifacts", add.workspace),
+                    &json!({ "kind": kind, "locator": locator }),
+                )?,
+            })
+        }
+        WorkspacesCommand::RemoveArtifact(remove) => Ok(HumanResult {
+            kind: OutputKind::ArtifactRemoved,
+            value: client.delete(&format!(
+                "/v1/workspaces/{}/artifacts/{}",
+                remove.workspace, remove.artifact
+            ))?,
+        }),
+    }
+}
+
+fn workspace_agent_path(args: &WorkspaceAgentArgs) -> Result<String, CliError> {
+    require_id(&args.agent, "agent id")?;
+    Ok(format!(
+        "/v1/workspaces/{}/agents/{}",
+        args.workspace,
+        args.agent.trim()
+    ))
 }
 
 fn execute_posts(client: &BoardClient, args: PostsArgs) -> Result<HumanResult, CliError> {

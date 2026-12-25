@@ -74,6 +74,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/tasks/{task_id}/usage", post(record_usage_route))
         .route("/v1/tasks/{task_id}/complete", post(complete_task_route))
         .route("/v1/tasks/{task_id}/fail", post(fail_task_route))
+        .merge(crate::projects::routes())
         .with_state(state)
 }
 

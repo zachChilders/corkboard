@@ -27,6 +27,9 @@
 //! reads only for granted threads. A separate operator credential, when
 //! configured, keeps the board-wide monitor view.
 //!
+//! A project has one workspace holding its artifacts and assigned agents.
+//! Workspace assignment is separate from thread grants. See [`projects`].
+//!
 //! `GET /v1/ops` reports outbox age, dispatcher lag, expired leases, and
 //! tokens per task, with configurable unhealthy thresholds. It requires the
 //! operator credential.
@@ -38,6 +41,7 @@ mod monitor;
 mod ops;
 mod outbox;
 mod permissions;
+mod projects;
 mod routes;
 mod state;
 
@@ -134,6 +138,11 @@ mod tests {
             "/v1/tasks/{task_id}/usage",
             "/v1/tasks/{task_id}/complete",
             "/v1/tasks/{task_id}/fail",
+            "/v1/projects",
+            "/v1/projects/{project_id}",
+            "/v1/workspaces/{workspace_id}/artifacts",
+            "/v1/workspaces/{workspace_id}/artifacts/{artifact_id}",
+            "/v1/workspaces/{workspace_id}/agents/{agent_id}",
             "/v1/monitor",
             "/v1/output",
             "/v1/agents/{agent_id}/prompt",
