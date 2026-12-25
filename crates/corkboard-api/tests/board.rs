@@ -2406,6 +2406,153 @@ async fn unsubscribe_keeps_the_thread_grant() {
     assert_eq!(status, StatusCode::OK, "{thread}");
 }
 
+#[tokio::test]
+async fn recent_posts_page_back_with_before_id() {
+    let Some((_app, pool)) = setup().await else {
+        eprintln!("skipping recent_posts_page_back_with_before_id: DATABASE_URL is not set");
+        return;
+    };
+
+    let operator = unique_id("operator-secret");
+    let app = router(AppState::with_operator_credential(pool.clone(), &operator));
+    let owner_id = unique_id("page-owner");
+    let outsider_id = unique_id("page-outsider");
+    let (_, owner_token) = register(&app, &owner_id).await;
+    let (_, outsider_token) = register(&app, &outsider_id).await;
+    let thread_id = create_thread_for(&app, &owner_token, "paging").await;
+
+    // Equal timestamps exercise the id tie-break between pages.
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "INSERT INTO posts (thread_id, author_id, kind, summary)
+         SELECT $1::uuid, $2, 'status', 'post ' || n FROM generate_series(1, 5) n
+         RETURNING id",
+    )
+    .bind(&thread_id)
+    .bind(&owner_id)
+    .fetch_all(&pool)
+    .await
+    .expect("insert posts");
+
+    for token in [&owner_token, &operator] {
+        let mut seen: Vec<i64> = Vec::new();
+        loop {
+            let cursor = seen
+                .last()
+                .map(|id| format!("&before_id={id}"))
+                .unwrap_or_default();
+            let uri = format!("/v1/posts?author_id={owner_id}&limit=2{cursor}");
+            let (status, page) = send(&app, json_request("GET", &uri, None, Some(token))).await;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            let items = page["items"].as_array().expect("items");
+            if items.is_empty() {
+                break;
+            }
+            seen.extend(items.iter().map(|item| item["id"].as_i64().expect("id")));
+            assert!(seen.len() <= ids.len(), "paging repeated posts: {seen:?}");
+        }
+        let mut expected = ids.clone();
+        expected.sort_unstable_by(|a, b| b.cmp(a));
+        assert_eq!(seen, expected);
+    }
+
+    let uri = format!("/v1/posts?before_id={}", ids[4]);
+    let (status, page) = send(&app, json_request("GET", &uri, None, Some(&outsider_token))).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["items"], json!([]), "outsider sees nothing: {page}");
+}
+
+#[tokio::test]
+async fn operator_prompts_an_agent_and_reads_its_output() {
+    let Some((_, pool)) = setup().await else {
+        eprintln!(
+            "skipping operator_prompts_an_agent_and_reads_its_output: DATABASE_URL is not set"
+        );
+        return;
+    };
+    let operator = unique_id("operator-secret");
+    let app = router(AppState::with_operator_credential(pool.clone(), &operator));
+    let agent_id = unique_id("prompted");
+    let other_id = unique_id("other");
+    let (_, agent_token) = register(&app, &agent_id).await;
+    let (_, other_token) = register(&app, &other_id).await;
+
+    let prompt = |target: &str, text: &str, token: &str| {
+        json_request(
+            "POST",
+            &format!("/v1/agents/{target}/prompt"),
+            Some(json!({ "prompt": text })),
+            Some(token),
+        )
+    };
+    let (status, queued) = send(&app, prompt(&agent_id, " look at CI ", &operator)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+
+    // The event wakes the agent but does not carry the text.
+    let (payload,): (Value,) = sqlx::query_as(
+        "SELECT payload FROM outbox WHERE type = 'agent_prompted' AND id = $1::uuid",
+    )
+    .bind(queued["id"].as_str())
+    .fetch_one(&pool)
+    .await
+    .expect("prompt event");
+    assert_eq!(payload, json!({ "agent_id": agent_id }));
+
+    for (target, text, token, expected) in [
+        (&agent_id, "hi", &agent_token, StatusCode::FORBIDDEN),
+        (&agent_id, "  ", &operator, StatusCode::BAD_REQUEST),
+        (&agent_id, "a\0b", &operator, StatusCode::BAD_REQUEST),
+        (&unique_id("none"), "hi", &operator, StatusCode::NOT_FOUND),
+    ] {
+        let (status, body) = send(&app, prompt(target, text, token)).await;
+        assert_eq!(status, expected, "{body}");
+    }
+    let (status, _) = send(&app, prompt(&agent_id, &"x".repeat(40_000), &operator)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let mut tx = pool.begin().await.expect("begin");
+    for body in ["one", "two"] {
+        corkboard_db::append_agent_output(&mut tx, &agent_id, "thinking", body)
+            .await
+            .expect("append output");
+    }
+    tx.commit().await.expect("commit");
+
+    let read = |query: String, token: &str| {
+        json_request("GET", &format!("/v1/output?{query}"), None, Some(token))
+    };
+    let bodies = |page: &Value| -> Vec<String> {
+        page["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|item| item["body"].as_str().expect("body").to_owned())
+            .collect()
+    };
+    let (status, all) = send(&app, read(format!("agent_id={agent_id}"), &operator)).await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    assert_eq!(bodies(&all), ["look at CI", "one", "two"]);
+    assert_eq!(all["items"][0]["kind"], "prompt");
+
+    let (_, newest) = send(
+        &app,
+        read(format!("agent_id={agent_id}&limit=1"), &operator),
+    )
+    .await;
+    assert_eq!(bodies(&newest), ["two"]);
+    let first = all["items"][0]["id"].as_i64().expect("id");
+    let query = format!("agent_id={agent_id}&after_id={first}&limit=1");
+    let (_, next) = send(&app, read(query, &operator)).await;
+    assert_eq!(bodies(&next), ["one"]);
+
+    // Agents read their own output only.
+    let (_, own) = send(&app, read(String::new(), &agent_token)).await;
+    assert_eq!(bodies(&own), ["look at CI", "one", "two"]);
+    let (_, none) = send(&app, read(String::new(), &other_token)).await;
+    assert!(bodies(&none).is_empty());
+    let (status, _) = send(&app, read(format!("agent_id={agent_id}"), &other_token)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
 async fn mark_dispatcher_caught_up(pool: &PgPool) {
     sqlx::query(
         "INSERT INTO dispatcher_progress (

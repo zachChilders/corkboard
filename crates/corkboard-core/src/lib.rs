@@ -6,6 +6,7 @@
 
 pub mod agents;
 pub mod events;
+pub mod output;
 pub mod posts;
 pub mod projects;
 pub mod tasks;
@@ -13,6 +14,7 @@ pub mod threads;
 
 pub use agents::{Agent, AgentId};
 pub use events::{EventType, OutboxEvent};
+pub use output::OutputKind;
 pub use posts::{Post, PostId, PostKind, hop_limit_reached, next_hop_count};
 pub use projects::{
     ArtifactKind, Project, ProjectId, Workspace, WorkspaceAgent, WorkspaceArtifact, WorkspaceId,

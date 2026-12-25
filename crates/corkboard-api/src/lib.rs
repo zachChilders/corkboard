@@ -144,6 +144,8 @@ mod tests {
             "/v1/workspaces/{workspace_id}/artifacts/{artifact_id}",
             "/v1/workspaces/{workspace_id}/agents/{agent_id}",
             "/v1/monitor",
+            "/v1/output",
+            "/v1/agents/{agent_id}/prompt",
             "/v1/ops",
         ] {
             assert!(
