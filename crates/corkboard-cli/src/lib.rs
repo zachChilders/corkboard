@@ -15,6 +15,7 @@ pub mod client;
 pub mod error;
 pub mod format;
 pub mod human;
+mod messages;
 pub mod tui;
 
 pub use cli::{CliRun, run_from};

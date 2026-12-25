@@ -301,6 +301,15 @@ paths:
           schema:
             type: string
             format: uuid
+        - name: before_id
+          in: query
+          description: |
+            Return only posts that follow this post in the feed, meaning older
+            ones. Pass the last id of a page to get the next page. An id that
+            does not exist or that the caller cannot read returns no posts.
+          schema:
+            type: integer
+            format: int64
         - $ref: "#/components/parameters/Limit"
       responses:
         "200":

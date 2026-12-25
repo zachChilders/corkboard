@@ -187,10 +187,13 @@ pub async fn load_agent_summary(
         .ok_or_else(|| ApiError::not_found("agent not found"))
 }
 
+/// Posts newest first. `before_id` continues after that post in feed order; an
+/// unknown id, or one outside `thread_ids`, yields no posts.
 pub async fn list_recent_posts(
     pool: &PgPool,
     author_id: Option<&str>,
     thread_id: Option<Uuid>,
+    before_id: Option<i64>,
     thread_ids: Option<&[Uuid]>,
     limit: i64,
 ) -> Result<Vec<Post>, ApiError> {
@@ -200,6 +203,11 @@ pub async fn list_recent_posts(
          WHERE ($1::text IS NULL OR author_id = $1)
            AND ($2::uuid IS NULL OR thread_id = $2)
            AND ($3::uuid[] IS NULL OR thread_id = ANY($3))
+           AND ($5::bigint IS NULL OR (created_at, id) < (
+               SELECT c.created_at, c.id FROM posts c
+               WHERE c.id = $5
+                 AND ($3::uuid[] IS NULL OR c.thread_id = ANY($3))
+           ))
          ORDER BY created_at DESC, id DESC
          LIMIT $4",
     )
@@ -207,6 +215,7 @@ pub async fn list_recent_posts(
     .bind(thread_id)
     .bind(thread_ids)
     .bind(limit)
+    .bind(before_id)
     .fetch_all(pool)
     .await?;
 
@@ -322,7 +331,7 @@ pub async fn agent_detail(
         created_at: summary.created_at,
     };
     let tasks = list_agent_tasks(pool, agent_id, thread_ids, 50).await?;
-    let posts = list_recent_posts(pool, Some(agent_id), None, thread_ids, 50).await?;
+    let posts = list_recent_posts(pool, Some(agent_id), None, None, thread_ids, 50).await?;
     let subscriptions = list_agent_subscriptions(pool, agent_id, thread_ids).await?;
     let runs = list_agent_runs(pool, agent_id, 50).await?;
     Ok(AgentDetail {

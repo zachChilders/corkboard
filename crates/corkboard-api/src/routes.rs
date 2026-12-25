@@ -269,6 +269,7 @@ async fn list_recent_posts(
         &state.pool,
         author_id,
         query.thread_id,
+        query.before_id,
         thread_ids.as_deref(),
         limit,
     )
@@ -284,7 +285,7 @@ async fn get_monitor(
     let scope = thread_ids.as_deref();
     let agents = monitor::list_agent_summaries(&state.pool, scope).await?;
     let tasks = monitor::task_counts(&state.pool, scope).await?;
-    let recent_posts = monitor::list_recent_posts(&state.pool, None, None, scope, 20).await?;
+    let recent_posts = monitor::list_recent_posts(&state.pool, None, None, None, scope, 20).await?;
     Ok(Json(MonitorSnapshot {
         generated_at: chrono::Utc::now(),
         wake_window_seconds: WAKE_WINDOW_SECS,

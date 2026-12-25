@@ -2,6 +2,7 @@
 //!
 //! High-level view lists every agent with a derived status. Enter drills into
 //! one agent. Status colors change when an agent starts waking or working.
+//! `m` opens the message feed from either view; see `messages.rs`.
 //!
 //! Wake display uses the API `waking` status: a `started` `agent_runs` row
 //! newer than the wake window. The dispatcher does not store a distinct wake
@@ -26,6 +27,7 @@ use serde_json::Value;
 
 use crate::client::BoardClient;
 use crate::error::CliError;
+use crate::messages::{self, Action, Messages};
 
 const FLASH_FOR: Duration = Duration::from_secs(4);
 
@@ -77,6 +79,8 @@ enum Pane {
 struct App {
     snapshot: Value,
     detail: Option<Value>,
+    /// Message feed, drawn over the swarm or agent view while open.
+    messages: Option<Messages>,
     selected: usize,
     table: TableState,
     pane: Pane,
@@ -92,6 +96,7 @@ impl App {
         Self {
             snapshot: Value::Null,
             detail: None,
+            messages: None,
             selected: 0,
             table,
             pane: Pane::Tasks,
@@ -145,6 +150,33 @@ impl App {
                 Err(err) => self.error = Some(err.body.message),
             }
         }
+
+        if let Some(messages) = &mut self.messages
+            && let Err(err) = messages.refresh(|before| messages::fetch_page(client, before))
+        {
+            self.error = Some(err.body.message);
+        }
+    }
+
+    fn open_messages(&mut self, client: &BoardClient) {
+        let mut messages = Messages::default();
+        if let Err(err) = messages.refresh(|before| messages::fetch_page(client, before)) {
+            self.error = Some(err.body.message);
+        }
+        self.messages = Some(messages);
+    }
+
+    fn messages_key(&mut self, key: KeyCode, client: &BoardClient) {
+        let Some(messages) = &mut self.messages else {
+            return;
+        };
+        if messages.handle_key(key) == Action::Close {
+            self.messages = None;
+        } else if let Err(err) =
+            messages.load_older_if_needed(|before| messages::fetch_page(client, before))
+        {
+            self.error = Some(err.body.message);
+        }
     }
 
     fn note_status_changes(&mut self, snapshot: &Value) {
@@ -197,13 +229,15 @@ fn run_loop(
         if event::poll(timeout).map_err(|err| CliError::internal(format!("event poll: {err}")))? {
             match event::read().map_err(|err| CliError::internal(format!("event read: {err}")))? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
-                    KeyCode::Char('q') | KeyCode::Esc if app.detail.is_none() => return Ok(()),
-                    KeyCode::Esc => {
-                        app.detail = None;
-                    }
                     KeyCode::Char('r') => {
                         app.refresh(client);
                         last_refresh = Instant::now();
+                    }
+                    code if app.messages.is_some() => app.messages_key(code, client),
+                    KeyCode::Char('m') => app.open_messages(client),
+                    KeyCode::Char('q') | KeyCode::Esc if app.detail.is_none() => return Ok(()),
+                    KeyCode::Esc => {
+                        app.detail = None;
                     }
                     KeyCode::Down | KeyCode::Char('j') if app.detail.is_none() => {
                         let len = app.agents().len();
@@ -276,7 +310,9 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &mut App) {
         .split(frame.area());
 
     frame.render_widget(header(app), chunks[0]);
-    if app.detail.is_some() {
+    if let Some(messages) = &mut app.messages {
+        messages.draw(frame, chunks[1]);
+    } else if app.detail.is_some() {
         draw_detail(frame, app, chunks[1]);
     } else {
         draw_swarm(frame, app, chunks[1]);
@@ -309,10 +345,12 @@ fn header(app: &App) -> Paragraph<'_> {
 }
 
 fn footer(app: &App) -> Paragraph<'_> {
-    let help = if app.detail.is_some() {
-        "esc back   tab/1-4 panes   r refresh   q quit from swarm"
+    let help = if let Some(messages) = &app.messages {
+        messages.help()
+    } else if app.detail.is_some() {
+        "esc back   tab/1-4 panes   m messages   r refresh   q quit from swarm"
     } else {
-        "↑↓/jk select   enter drill in   r refresh   q quit"
+        "↑↓/jk select   enter drill in   m messages   r refresh   q quit"
     };
     let text = match &app.error {
         Some(error) => format!("{help}    error: {error}"),
@@ -519,7 +557,7 @@ fn render_runs(value: Option<&Value>) -> String {
         .join("\n")
 }
 
-fn str_field(value: &Value, key: &str) -> String {
+pub(crate) fn str_field(value: &Value, key: &str) -> String {
     value
         .get(key)
         .and_then(Value::as_str)
@@ -535,7 +573,7 @@ fn opt_field(value: &Value, key: &str) -> String {
     }
 }
 
-fn num(value: &Value, key: &str) -> String {
+pub(crate) fn num(value: &Value, key: &str) -> String {
     value
         .get(key)
         .map(|item| match item {
@@ -562,7 +600,7 @@ pub fn render_swarm_for_test(snapshot: Value, width: u16, height: u16) -> String
 }
 
 #[cfg(test)]
-fn buffer_text(buffer: &ratatui::buffer::Buffer) -> String {
+pub(crate) fn buffer_text(buffer: &ratatui::buffer::Buffer) -> String {
     let area = buffer.area;
     let mut out = String::new();
     for y in 0..area.height {

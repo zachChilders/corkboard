@@ -137,6 +137,7 @@ pub struct ListRecentPostsQuery {
     pub limit: Option<i64>,
     pub author_id: Option<String>,
     pub thread_id: Option<Uuid>,
+    pub before_id: Option<i64>,
 }
 
 /// Seconds a `started` agent run is treated as a wakeup in monitor views.
