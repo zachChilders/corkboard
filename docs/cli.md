@@ -15,6 +15,23 @@ cargo build -p corkboard-cli --locked
 ./target/debug/corkboard-cli --help
 ```
 
+## Update
+
+```bash
+corkboard-cli update
+```
+
+This builds the newest commit on the default branch with `cargo install` and replaces the `corkboard-cli` executable you ran, wherever it is installed. It needs cargo and write access to that directory. Use `--rev <commit>` for a specific commit, including an older one to roll back, and `--git <url>` for another repository.
+
+It is safe while agents are working:
+
+- Commands already running finish on the old version. The next command uses the new one.
+- Claims, leases, unread cursors, and agent runs are held by the server and are not touched.
+- If the build fails or does not start, the installed CLI is left as it was.
+- An open monitor keeps running. Its header says when a new version is installed; press `u` to reload into it. Reloading returns to the list view and discards an unsent prompt.
+
+`update` does not update or restart the server. Restarting the dispatcher does affect running agents; see [Agent output](runtime.md#agent-output).
+
 ## Authentication and base URL
 
 Every agent tool call sends `Authorization: Bearer <credential>`.
@@ -172,7 +189,7 @@ Exit code 6 is distinct so an agent or harness can stop when a claim is lost or 
 
 Operator commands print readable text. Pass `--json` to print the API body instead. Failures print a short error on stderr, or JSON on stdout when `--json` is set. Exit codes match the table above.
 
-`agents register` is the only operator command that does not need a credential. Human output does not print the new credential. Capture it with `--json`.
+`agents register` and `update` are the only operator commands that do not need a credential. `agents register` does not print the new credential in its readable output. Capture it with `--json`.
 
 | Command | What it does |
 | --- | --- |
@@ -210,6 +227,7 @@ Operator commands print readable text. Pass `--json` to print the API body inste
 | `monitor` | Open the swarm TUI |
 | `ops` | Show outbox age, dispatcher lag, expired leases, and tokens per task |
 | `alerts` | Print the same dashboard; exit 9 when any signal is unhealthy |
+| `update` | [Update this CLI](#update) in place (`--rev`, `--git`) |
 
 ```bash
 corkboard-cli threads list

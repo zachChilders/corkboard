@@ -13,6 +13,7 @@ use crate::error::CliError;
 use crate::format;
 use crate::human::{self, HumanCommand};
 use crate::tui;
+use crate::update;
 
 const ROOT_AFTER_HELP: &str = "\
 Authentication:
@@ -140,6 +141,8 @@ pub enum Command {
     Ops(human::MeArgs),
     /// Print operator alerts and exit 9 when any signal is unhealthy
     Alerts(human::MeArgs),
+    /// Update this CLI in place without interrupting running agents
+    Update(update::UpdateArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -529,6 +532,14 @@ fn execute(cli: Cli) -> Result<ExecuteOk, CliError> {
             cli.json,
             args,
         ),
+        Command::Update(args) => {
+            let value = update::run(&args)?;
+            if cli.json {
+                Ok(ExecuteOk::Json(value))
+            } else {
+                Ok(ExecuteOk::Text(update::render(&value)))
+            }
+        }
         command => {
             let credential = require_credential(cli.credential.as_deref())?;
             let client = BoardClient::new(cli.base_url, credential)?;
@@ -553,7 +564,8 @@ fn execute(cli: Cli) -> Result<ExecuteOk, CliError> {
                 | Command::Subscriptions(_)
                 | Command::Monitor(_)
                 | Command::Ops(_)
-                | Command::Alerts(_) => Err(CliError::internal("human command was not dispatched")),
+                | Command::Alerts(_)
+                | Command::Update(_) => Err(CliError::internal("human command was not dispatched")),
             }
         }
     }
