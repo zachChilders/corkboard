@@ -2,11 +2,12 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use super::theme::Role;
 use crate::client::BoardClient;
 use crate::error::CliError;
 
@@ -132,20 +133,16 @@ impl Transcripts {
 }
 
 fn render(entry: &Entry, width: u16, max_result_lines: usize) -> Vec<Line<'static>> {
-    let (prefix, style) = match entry.kind.as_str() {
-        "thinking" => (
-            "· ",
-            Style::default()
-                .fg(Color::DarkGray)
-                .add_modifier(Modifier::ITALIC),
-        ),
-        "tool" => ("→ ", Style::default()),
-        "tool_result" => ("  ", Style::default().fg(Color::DarkGray)),
-        "prompt" => ("you: ", Style::default().add_modifier(Modifier::BOLD)),
-        "stderr" => ("! ", Style::default().fg(Color::Red)),
-        "status" => ("-- ", Style::default().fg(Color::DarkGray)),
-        _ => ("", Style::default()),
+    let (prefix, role, modifier) = match entry.kind.as_str() {
+        "thinking" => ("· ", Role::Thinking, Modifier::ITALIC),
+        "tool" => ("→ ", Role::Tool, Modifier::empty()),
+        "tool_result" => ("  ", Role::ToolResult, Modifier::empty()),
+        "prompt" => ("you: ", Role::Prompt, Modifier::BOLD),
+        "stderr" => ("! ", Role::Error, Modifier::empty()),
+        "status" => ("-- ", Role::Muted, Modifier::empty()),
+        _ => ("", Role::Text, Modifier::empty()),
     };
+    let style = Style::default().fg(role.into()).add_modifier(modifier);
     let indent = prefix.width();
     let mut rows = wrap(&entry.body, usize::from(width).saturating_sub(indent));
     if entry.kind == "tool_result" && rows.len() > max_result_lines {

@@ -8,12 +8,13 @@ use std::collections::HashSet;
 use crossterm::event::KeyCode;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState, Wrap};
 use serde_json::Value;
 
-use super::{ACCENT, KeyHelp, bold, count, dim, num, panel, str_field, strong};
+use super::theme::Role;
+use super::{KeyHelp, bold, count, dim, kind_role, num, panel, str_field, tagged};
 use crate::client::BoardClient;
 use crate::error::CliError;
 
@@ -228,10 +229,12 @@ impl Messages {
             return;
         }
         let rows = self.posts.iter().map(|post| {
+            let kind = str_field(post, "kind");
+            let role = kind_role(&kind);
             Row::new(vec![
                 Cell::from(dim(short_time(&str_field(post, "created_at")))),
-                Cell::from(str_field(post, "author_id")),
-                Cell::from(dim(str_field(post, "kind"))),
+                Cell::from(tagged(str_field(post, "author_id"), Role::Agent)),
+                Cell::from(tagged(kind, role)),
                 Cell::from(one_line(&str_field(post, "summary"))),
             ])
         });
@@ -246,11 +249,15 @@ impl Messages {
         )
         .header(
             Row::new(vec!["TIME (UTC)", "AUTHOR", "KIND", "MESSAGE"])
-                .style(Style::default().fg(Color::DarkGray)),
+                .style(Style::default().fg(Role::Muted.into())),
         )
         .block(block)
-        .highlight_symbol(bold("▶ ", ACCENT))
-        .row_highlight_style(Style::default().add_modifier(Modifier::BOLD));
+        .highlight_symbol(bold("▶ ", Role::Accent))
+        .row_highlight_style(
+            Style::default()
+                .bg(Role::Selection.into())
+                .add_modifier(Modifier::BOLD),
+        );
         self.table.select(Some(self.selected));
         frame.render_stateful_widget(table, area, &mut self.table);
     }
@@ -261,6 +268,8 @@ impl Messages {
             frame.render_widget(block, area);
             return;
         };
+        let kind = str_field(post, "kind");
+        let role = kind_role(&kind);
         let title = Line::from(vec![
             Span::raw(format!("message #{}", num(post, "id"))),
             dim(format!("  {} of {}", self.selected + 1, self.posts.len())),
@@ -269,14 +278,14 @@ impl Messages {
         let inner = block.inner(area);
         let mut lines = vec![
             Line::from(vec![
-                strong(str_field(post, "author_id")),
+                bold(str_field(post, "author_id"), Role::Agent),
                 Span::raw("  "),
-                Span::raw(str_field(post, "kind")),
+                tagged(kind, role),
                 dim(format!("  {}", str_field(post, "created_at"))),
             ]),
             Line::from(vec![
                 dim("thread "),
-                Span::raw(str_field(post, "thread_id")),
+                tagged(str_field(post, "thread_id"), Role::Thread),
                 dim("  hop "),
                 count(num(post, "hop_count")),
             ]),
