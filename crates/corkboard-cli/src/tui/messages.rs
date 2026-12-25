@@ -13,9 +13,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Wrap};
 use serde_json::Value;
 
+use super::{num, str_field};
 use crate::client::BoardClient;
 use crate::error::CliError;
-use crate::tui::{num, str_field};
 
 /// Largest page the board API serves.
 const PAGE_SIZE: usize = 200;
@@ -355,7 +355,7 @@ mod tests {
         terminal
             .draw(|frame| messages.draw(frame, frame.area()))
             .expect("draw messages");
-        crate::tui::buffer_text(terminal.backend().buffer())
+        terminal.backend().to_string()
     }
 
     #[test]

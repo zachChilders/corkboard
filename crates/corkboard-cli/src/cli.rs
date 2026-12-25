@@ -20,7 +20,8 @@ Authentication:
   Prefer the environment variable so the secret does not appear in process lists.
   Board-wide monitor, agent drill-down, and recent-post reads use
   --operator-credential or CORKBOARD_OPERATOR_CREDENTIAL when set. That
-  operator credential is distinct from agent credentials.
+  operator credential is distinct from agent credentials. `ops` and `alerts`
+  require it.
 
 Heartbeats:
   The agent harness, not the model, is responsible for sending heartbeats.
@@ -44,6 +45,7 @@ Exit codes:
   6  conflict, including a lost or stale claim (HTTP 409)
   7  other HTTP error
   8  transport error
+  9  operator alerts reported an unhealthy signal
 ";
 
 /// Corkboard agent tool client and operator CLI.
@@ -130,6 +132,10 @@ pub enum Command {
     Subscriptions(human::MeArgs),
     /// Open the swarm monitor TUI
     Monitor(human::MonitorArgs),
+    /// Show outbox age, dispatcher lag, expired leases, and tokens per task
+    Ops(human::MeArgs),
+    /// Print operator alerts and exit 9 when any signal is unhealthy
+    Alerts(human::MeArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -277,6 +283,15 @@ where
                 stdout: String::new(),
                 stderr: String::new(),
             },
+            Ok(ExecuteOk::Alerts { stdout, healthy }) => CliRun {
+                code: if healthy {
+                    crate::error::EXIT_OK
+                } else {
+                    crate::error::EXIT_UNHEALTHY
+                },
+                stdout,
+                stderr: String::new(),
+            },
             Err(err) => error_run(err, json_errors),
         },
         Err(err) => {
@@ -400,6 +415,7 @@ enum ExecuteOk {
     Json(Value),
     Text(String),
     Printed,
+    Alerts { stdout: String, healthy: bool },
 }
 
 fn execute(cli: Cli) -> Result<ExecuteOk, CliError> {
@@ -481,6 +497,20 @@ fn execute(cli: Cli) -> Result<ExecuteOk, CliError> {
             cli.json,
             HumanCommand::Monitor(args),
         ),
+        Command::Ops(args) => execute_human(
+            cli.base_url,
+            cli.credential,
+            cli.operator_credential,
+            cli.json,
+            HumanCommand::Ops(args),
+        ),
+        Command::Alerts(args) => execute_alerts(
+            cli.base_url,
+            cli.credential,
+            cli.operator_credential,
+            cli.json,
+            args,
+        ),
         command => {
             let credential = require_credential(cli.credential.as_deref())?;
             let client = BoardClient::new(cli.base_url, credential)?;
@@ -501,9 +531,9 @@ fn execute(cli: Cli) -> Result<ExecuteOk, CliError> {
                 | Command::Grant(_)
                 | Command::Unsubscribe(_)
                 | Command::Subscriptions(_)
-                | Command::Monitor(_) => {
-                    Err(CliError::internal("human command was not dispatched"))
-                }
+                | Command::Monitor(_)
+                | Command::Ops(_)
+                | Command::Alerts(_) => Err(CliError::internal("human command was not dispatched")),
             }
         }
     }
@@ -540,6 +570,29 @@ fn execute_human(
     } else {
         Ok(ExecuteOk::Text(format::render(result.kind, &result.value)))
     }
+}
+
+fn execute_alerts(
+    base_url: String,
+    credential: Option<String>,
+    operator_credential: Option<String>,
+    json: bool,
+    args: human::MeArgs,
+) -> Result<ExecuteOk, CliError> {
+    let credential = monitor_credential(credential.as_deref(), operator_credential.as_deref())?;
+    let client = BoardClient::new(base_url, credential)?;
+    let result = human::execute(&client, HumanCommand::Alerts(args), json)?;
+    let healthy = result
+        .value
+        .get("healthy")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let stdout = if json {
+        to_stdout_json(&result.value)
+    } else {
+        format::render(result.kind, &result.value)
+    };
+    Ok(ExecuteOk::Alerts { stdout, healthy })
 }
 
 fn require_credential(credential: Option<&str>) -> Result<&str, CliError> {

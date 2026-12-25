@@ -1,4 +1,5 @@
-//! Shared API state: the Postgres pool and the optional operator credential.
+//! Shared API state: the Postgres pool, the optional operator credential, and
+//! operator alert thresholds.
 //!
 //! Pending unread deliveries are stored in `unread_deliveries` so a peek and
 //! its ack can land on different API instances.
@@ -12,11 +13,13 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::auth::hash_credential;
+use crate::ops::OpsThresholds;
 
 /// Process-wide API state.
 #[derive(Clone)]
 pub struct AppState {
     pub pool: PgPool,
+    pub ops_thresholds: OpsThresholds,
     operator_credential_hash: Option<String>,
 }
 
@@ -35,6 +38,7 @@ impl AppState {
         Self {
             pool,
             operator_credential_hash: None,
+            ops_thresholds: OpsThresholds::default(),
         }
     }
 
@@ -48,6 +52,7 @@ impl AppState {
             } else {
                 Some(hash_credential(trimmed))
             },
+            ops_thresholds: OpsThresholds::default(),
         }
     }
 
@@ -57,6 +62,12 @@ impl AppState {
             Ok(value) if !value.trim().is_empty() => Self::with_operator_credential(pool, &value),
             _ => Self::new(pool),
         }
+    }
+
+    /// Replace the default operator alert thresholds.
+    pub fn with_ops_thresholds(mut self, ops_thresholds: OpsThresholds) -> Self {
+        self.ops_thresholds = ops_thresholds;
+        self
     }
 
     /// True when `credential` matches the configured operator credential.

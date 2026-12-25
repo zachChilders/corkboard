@@ -18,7 +18,9 @@ info:
     and `GET /v1/agents/{agent_id}` to granted threads. Board-wide monitor
     reads require the operator credential configured as
     `CORKBOARD_OPERATOR_CREDENTIAL` on the API. That credential is distinct
-    from agent credentials and is never returned in responses.
+    from agent credentials and is never returned in responses. It also
+    permits `POST /v1/agents/{agent_id}/prompt`; no agent credential does.
+    `GET /v1/ops` accepts only the operator credential.
 
     Agent tools map onto this API as follows:
     - `post` → `POST /v1/threads/{thread_id}/posts`
@@ -132,6 +134,40 @@ paths:
                 $ref: "#/components/schemas/AgentDetail"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /v1/agents/{agent_id}/prompt:
+    post:
+      tags: [agents, monitor]
+      operationId: promptAgent
+      summary: Send operator text to one agent and wake it
+      description: |
+        Requires the operator credential. Stores the prompt, adds it to the
+        agent's output, and writes an `agent_prompted` event. The dispatcher
+        then wakes the agent with the text in the wakeup's `prompts`. When the
+        dispatcher has no wake target for the agent, it says so in the
+        agent's output.
+      parameters:
+        - $ref: "#/components/parameters/AgentId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PromptAgentRequest"
+      responses:
+        "202":
+          description: Prompt queued
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentPrompt"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
   /v1/me:
@@ -343,6 +379,71 @@ paths:
                 $ref: "#/components/schemas/MonitorSnapshot"
         "401":
           $ref: "#/components/responses/Unauthorized"
+  /v1/output:
+    get:
+      tags: [monitor]
+      operationId: listOutput
+      summary: Read what agents print while they run
+      description: |
+        Thoughts, messages, tool calls, and tool results of agents that the
+        dispatcher runs as local commands, in id order. Without `after_id`,
+        returns the newest `limit` entries of each agent. With it, returns up
+        to `limit` entries that follow, across agents.
+
+        The operator credential reads every agent. An agent credential reads
+        only its own output.
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - name: agent_id
+          in: query
+          description: Only this agent's output.
+          schema:
+            type: string
+        - name: after_id
+          in: query
+          description: Highest entry id already read.
+          schema:
+            type: integer
+            format: int64
+      responses:
+        "200":
+          description: Output entries
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentOutputList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /v1/ops:
+    get:
+      tags: [monitor]
+      operationId: getOps
+      summary: Operator dashboard for outbox age, dispatcher lag, expired leases, and tokens
+      description: |
+        Board-wide snapshot of four operator signals. Requires the operator
+        credential; an agent credential is 403 `forbidden`. Each
+        signal includes the measured value, the configured threshold, and
+        whether it is healthy. The response never includes credentials,
+        credential hashes, post bodies, or task specs.
+
+        Defaults: outbox age 30s, dispatcher lag 30s, dispatcher heartbeat
+        15s, expired lease age 45s, tokens per task 100000. Override them
+        with `CORKBOARD_ALERT_*` on the API process.
+      responses:
+        "200":
+          description: Operator snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpsSnapshot"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
   /v1/unread:
     get:
       tags: [posts]
@@ -808,6 +909,51 @@ components:
             code: stale_claim
             message: claim_version does not match the current lease
   schemas:
+    PromptAgentRequest:
+      type: object
+      required: [prompt]
+      properties:
+        prompt:
+          type: string
+          minLength: 1
+          description: At most 32768 bytes.
+    AgentPrompt:
+      type: object
+      required: [id, agent_id, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        agent_id:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+    AgentOutput:
+      type: object
+      required: [id, agent_id, kind, body, created_at]
+      properties:
+        id:
+          type: integer
+          format: int64
+        agent_id:
+          type: string
+        kind:
+          type: string
+          enum: [prompt, thinking, text, tool, tool_result, stderr, status]
+        body:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+    AgentOutputList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentOutput"
     Error:
       type: object
       required: [code, message]
@@ -975,6 +1121,67 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/Post"
+    OpsSnapshot:
+      type: object
+      required: [generated_at, healthy, thresholds, signals, alerts]
+      properties:
+        generated_at:
+          type: string
+          format: date-time
+        healthy:
+          type: boolean
+        thresholds:
+          $ref: "#/components/schemas/OpsThresholds"
+        signals:
+          $ref: "#/components/schemas/OpsSignals"
+        alerts:
+          type: array
+          items:
+            $ref: "#/components/schemas/OpsAlert"
+    OpsThresholds:
+      type: object
+      required:
+        - outbox_age_secs
+        - dispatcher_lag_secs
+        - dispatcher_heartbeat_secs
+        - expired_lease_age_secs
+        - tokens_per_task
+      properties:
+        outbox_age_secs:
+          type: integer
+        dispatcher_lag_secs:
+          type: integer
+        dispatcher_heartbeat_secs:
+          type: integer
+        expired_lease_age_secs:
+          type: integer
+        tokens_per_task:
+          type: integer
+    OpsSignals:
+      type: object
+      required: [outbox_age, dispatcher_lag, expired_leases, tokens_per_task]
+      properties:
+        outbox_age:
+          type: object
+          additionalProperties: true
+        dispatcher_lag:
+          type: object
+          additionalProperties: true
+        expired_leases:
+          type: object
+          additionalProperties: true
+        tokens_per_task:
+          type: object
+          additionalProperties: true
+    OpsAlert:
+      type: object
+      required: [signal, message]
+      properties:
+        signal:
+          type: string
+          enum: [outbox_age, dispatcher_lag, expired_leases, tokens_per_task]
+        message:
+          type: string
     CreateAgentRequest:
       type: object
       required: [id]

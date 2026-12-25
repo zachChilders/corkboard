@@ -140,6 +140,42 @@ pub struct ListRecentPostsQuery {
     pub before_id: Option<i64>,
 }
 
+/// Longest prompt accepted by `POST /v1/agents/{agent_id}/prompt`, in bytes.
+pub const MAX_PROMPT_BYTES: usize = 32 * 1024;
+
+#[derive(Debug, Deserialize)]
+pub struct PromptAgentRequest {
+    pub prompt: String,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct AgentPrompt {
+    pub id: Uuid,
+    pub agent_id: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListOutputQuery {
+    pub agent_id: Option<String>,
+    pub after_id: Option<i64>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct AgentOutput {
+    pub id: i64,
+    pub agent_id: String,
+    pub kind: String,
+    pub body: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AgentOutputList {
+    pub items: Vec<AgentOutput>,
+}
+
 /// Seconds a `started` agent run is treated as a wakeup in monitor views.
 pub const WAKE_WINDOW_SECS: i64 = 120;
 

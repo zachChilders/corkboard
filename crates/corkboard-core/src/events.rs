@@ -20,6 +20,7 @@ pub enum EventType {
     TaskReopened,
     SubscriptionChanged,
     ThreadGranted,
+    AgentPrompted,
 }
 
 impl EventType {
@@ -37,6 +38,7 @@ impl EventType {
             Self::TaskReopened => "task_reopened",
             Self::SubscriptionChanged => "subscription_changed",
             Self::ThreadGranted => "thread_granted",
+            Self::AgentPrompted => "agent_prompted",
         }
     }
 }
