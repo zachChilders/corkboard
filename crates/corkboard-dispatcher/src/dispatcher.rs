@@ -278,7 +278,10 @@ pub async fn run_from_env() -> Result<(), DispatchError> {
     corkboard_db::migrate(&pool)
         .await
         .map_err(|error| DispatchError::Config(format!("apply migrations: {error}")))?;
-    let wake = crate::wake::wake_adapter_from_config(config.wake_webhooks.clone())?;
+    let wake = crate::wake::wake_adapter_from_config(
+        config.wake_webhooks.clone(),
+        config.wake_commands.clone(),
+    )?;
     let mut consumer = crate::consumer::KafkaEventConsumer::connect(
         &config.kafka_bootstrap_servers,
         &config.consumer_group,

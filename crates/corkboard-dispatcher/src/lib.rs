@@ -51,9 +51,10 @@
 //! # Wake adapter
 //!
 //! [`wake::WakeAdapter`] starts a run. Tests use [`wake::RecordingWakeAdapter`].
-//! Production logs wakeups unless `CORKBOARD_WAKE_WEBHOOKS` maps each agent
-//! to a Grok Bot routine webhook URL and `Authorization` header copied from
-//! that Bot's routine panel.
+//! Production logs wakeups unless a wake target is configured.
+//! `CORKBOARD_WAKE_COMMANDS` maps a local agent to the command that runs it.
+//! `CORKBOARD_WAKE_WEBHOOKS` maps a Grok Bot to its routine webhook URL and
+//! `Authorization` header copied from that Bot's routine panel.
 //!
 //! # Configuration
 //!
@@ -61,6 +62,7 @@
 //! `KAFKA_BOOTSTRAP_SERVERS` (default `localhost:9092`; Compose services
 //! should use `kafka:19092`), consumer group, and batching window.
 
+mod command;
 mod config;
 mod consumer;
 mod dispatcher;
@@ -71,9 +73,10 @@ mod wake;
 
 use corkboard_core::EventType;
 
+pub use command::CommandWakeAdapter;
 pub use config::{
-    AgentWebhook, DEFAULT_BATCH_WINDOW, DEFAULT_CONSUMER_GROUP, DEFAULT_KAFKA_BOOTSTRAP_SERVERS,
-    DispatcherConfig,
+    AgentCommand, AgentWebhook, DEFAULT_BATCH_WINDOW, DEFAULT_CONSUMER_GROUP,
+    DEFAULT_KAFKA_BOOTSTRAP_SERVERS, DispatcherConfig,
 };
 pub use consumer::{ConsumedRecord, EventConsumer, KafkaEventConsumer};
 pub use dispatcher::{Dispatcher, IngestStats, run_from_env};

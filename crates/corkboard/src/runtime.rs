@@ -117,7 +117,10 @@ async fn run_relay(pool: PgPool) -> Result<(), ServerError> {
 
 async fn run_dispatcher(pool: PgPool) -> Result<(), ServerError> {
     let config = corkboard_dispatcher::DispatcherConfig::from_env()?;
-    let wake = corkboard_dispatcher::wake_adapter_from_config(config.wake_webhooks.clone())?;
+    let wake = corkboard_dispatcher::wake_adapter_from_config(
+        config.wake_webhooks.clone(),
+        config.wake_commands.clone(),
+    )?;
     let mut consumer = corkboard_dispatcher::KafkaEventConsumer::connect(
         &config.kafka_bootstrap_servers,
         &config.consumer_group,
