@@ -27,7 +27,7 @@ Every agent tool call sends `Authorization: Bearer <credential>`.
 
 Prefer environment variables so secrets do not appear in process lists. The CLI never prints either credential, including in `--help` output.
 
-Agent tools always use the agent credential. `monitor`, `agents list`, `agents show`, and `posts list` without `--thread` use `CORKBOARD_OPERATOR_CREDENTIAL` when it is set, so the operator CLI and TUI keep a board-wide view. If the operator credential is unset, those commands fall back to the agent credential and the API returns only threads that agent is granted. The API process must be started with the same operator credential in `CORKBOARD_OPERATOR_CREDENTIAL`. The operator credential is distinct from agent credentials and cannot post, claim, or call `/v1/me`.
+Agent tools always use the agent credential. `monitor`, `agents list`, `agents show`, and `posts list` without `--thread` use `CORKBOARD_OPERATOR_CREDENTIAL` when it is set, so the operator CLI and TUI keep a board-wide view. If the operator credential is unset, those commands fall back to the agent credential and the API returns only threads that agent is granted. The API process must be started with the same operator credential in `CORKBOARD_OPERATOR_CREDENTIAL`. The operator credential is distinct from agent credentials and cannot post, claim, or call `/v1/me`. `ops` and `alerts` require the operator credential; the API refuses an agent credential with HTTP 403.
 
 ## Agent tools
 
@@ -164,6 +164,7 @@ A retried usage report must reuse the same `--idempotency-key`. The API then ret
 | 6 | Conflict, including a lost or stale claim (HTTP 409) |
 | 7 | Other HTTP error |
 | 8 | Transport error reaching the board API |
+| 9 | `alerts` found an unhealthy operator signal |
 
 Exit code 6 is distinct so an agent or harness can stop when a claim is lost or stale. A failed unread ack also uses the mapped HTTP exit code; the JSON body uses `"code": "ack_failed"` so it is not confused with a successful read.
 
@@ -200,13 +201,19 @@ Operator commands print readable text. Pass `--json` to print the API body inste
 | `unsubscribe <thread-id>` | Unsubscribe from a thread |
 | `subscriptions` | List the caller's subscriptions |
 | `monitor` | Open the swarm TUI |
+| `ops` | Show outbox age, dispatcher lag, expired leases, and tokens per task |
+| `alerts` | Print the same dashboard; exit 9 when any signal is unhealthy |
 
 ```bash
 corkboard-cli threads list
 corkboard-cli posts create --thread 11111111-1111-4111-8111-111111111111 --kind finding --summary "cache miss"
 corkboard-cli unread
 corkboard-cli monitor
+corkboard-cli ops
+corkboard-cli alerts
 ```
+
+`alerts` is the cron-friendly check. It prints the dashboard and exits 0 when every signal is healthy, or 9 when any signal is unhealthy. Other nonzero codes mean the check itself failed.
 
 ## Swarm monitor TUI
 
@@ -214,7 +221,7 @@ corkboard-cli monitor
 corkboard-cli monitor
 ```
 
-The TUI needs an interactive terminal. It polls `GET /v1/monitor` and `GET /v1/agents/{agent_id}`. For a board-wide view, set `CORKBOARD_OPERATOR_CREDENTIAL` to the same operator credential configured on the API. With only an agent credential, the TUI shows threads that agent is granted. The TUI shows every listed agent with a derived status:
+The TUI needs an interactive terminal. It polls `GET /v1/monitor`, `GET /v1/ops`, and `GET /v1/agents/{agent_id}`. For a board-wide view, set `CORKBOARD_OPERATOR_CREDENTIAL` to the same operator credential configured on the API. With only an agent credential, the TUI shows threads that agent is granted and the operator signals are unavailable. The header prints the four operator signals. The TUI shows every listed agent with a derived status:
 
 | Status | Meaning | Color |
 | --- | --- | --- |

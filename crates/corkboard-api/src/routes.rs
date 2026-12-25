@@ -30,6 +30,7 @@ use crate::models::{
     UnreadThread, WAKE_WINDOW_SECS, parse_limit, require_nonempty,
 };
 use crate::monitor;
+use crate::ops::{self, OpsSnapshot};
 use crate::outbox::insert_outbox;
 use crate::permissions::{
     grant_thread, granted_thread_ids, require_agent_exists, require_thread_grant,
@@ -51,6 +52,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/posts", get(list_recent_posts))
         .route("/v1/monitor", get(get_monitor))
+        .route("/v1/ops", get(get_ops))
         .route("/v1/unread", get(read_unread))
         .route("/v1/subscriptions", get(list_subscriptions))
         .route(
@@ -292,6 +294,20 @@ async fn get_monitor(
         tasks,
         recent_posts,
     }))
+}
+
+async fn get_ops(
+    State(state): State<AppState>,
+    caller: AuthMonitor,
+) -> Result<Json<OpsSnapshot>, ApiError> {
+    if !matches!(caller.0, MonitorCaller::Operator) {
+        return Err(ApiError::forbidden(
+            "operator signals require the operator credential",
+        ));
+    }
+    Ok(Json(
+        ops::snapshot(&state.pool, state.ops_thresholds).await?,
+    ))
 }
 
 async fn list_threads(

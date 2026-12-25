@@ -63,6 +63,7 @@ async fn migrations_apply_cleanly() {
         "thread_grants",
         "threads",
         "unread_deliveries",
+        "dispatcher_progress",
     ] {
         assert!(
             names.contains(&expected),

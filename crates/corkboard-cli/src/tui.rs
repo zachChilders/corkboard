@@ -76,6 +76,8 @@ enum Pane {
 
 struct App {
     snapshot: Value,
+    ops: Option<Value>,
+    ops_forbidden: bool,
     detail: Option<Value>,
     selected: usize,
     table: TableState,
@@ -91,6 +93,8 @@ impl App {
         table.select(Some(0));
         Self {
             snapshot: Value::Null,
+            ops: None,
+            ops_forbidden: false,
             detail: None,
             selected: 0,
             table,
@@ -135,6 +139,22 @@ impl App {
                 }
             }
             Err(err) => self.error = Some(err.body.message),
+        }
+
+        match client.get("/v1/ops", &[]) {
+            Ok(ops) => {
+                self.ops = Some(ops);
+                self.ops_forbidden = false;
+            }
+            Err(err) => {
+                self.ops = None;
+                // An agent credential may use the monitor but not the
+                // operator signals; the header says so instead of an error.
+                self.ops_forbidden = err.body.http_status == Some(403);
+                if !self.ops_forbidden && self.error.is_none() {
+                    self.error = Some(err.body.message);
+                }
+            }
         }
 
         if let Some(agent_id) = self.selected_agent_id()
@@ -269,7 +289,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &mut App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
+            Constraint::Length(5),
             Constraint::Min(8),
             Constraint::Length(3),
         ])
@@ -295,7 +315,7 @@ fn header(app: &App) -> Paragraph<'_> {
         .iter()
         .filter(|agent| agent.get("status").and_then(Value::as_str) == Some("working"))
         .count();
-    let text = format!(
+    let swarm = format!(
         "corkboard swarm   agents {}   waking {}   working {}   tasks open {} claimed {} done {} failed {}",
         agents.len(),
         waking,
@@ -305,7 +325,46 @@ fn header(app: &App) -> Paragraph<'_> {
         num(&tasks, "done"),
         num(&tasks, "failed")
     );
-    Paragraph::new(text).block(Block::default().borders(Borders::ALL).title("monitor"))
+    let ops_line = if app.ops_forbidden {
+        "ops unavailable: operator credential required".to_owned()
+    } else {
+        ops_header(app.ops.as_ref())
+    };
+    Paragraph::new(format!("{swarm}\n{ops_line}"))
+        .block(Block::default().borders(Borders::ALL).title("monitor"))
+}
+
+fn ops_header(ops: Option<&Value>) -> String {
+    let Some(ops) = ops else {
+        return "ops unavailable".to_owned();
+    };
+    let healthy = ops.get("healthy").and_then(Value::as_bool) == Some(true);
+    let signals = ops.get("signals").cloned().unwrap_or(Value::Null);
+    let outbox = signals.get("outbox_age").cloned().unwrap_or(Value::Null);
+    let dispatcher = signals
+        .get("dispatcher_lag")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let leases = signals
+        .get("expired_leases")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let tokens = signals
+        .get("tokens_per_task")
+        .cloned()
+        .unwrap_or(Value::Null);
+    format!(
+        "ops {}   outbox {}s   dispatcher lag {}s   expired leases {}   max tokens {}",
+        if healthy { "healthy" } else { "ALERT" },
+        num(&outbox, "age_secs"),
+        dispatcher
+            .get("lag_secs")
+            .and_then(Value::as_i64)
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "-".to_owned()),
+        num(&leases, "count"),
+        num(&tokens, "max_tokens_spent")
+    )
 }
 
 fn footer(app: &App) -> Paragraph<'_> {
