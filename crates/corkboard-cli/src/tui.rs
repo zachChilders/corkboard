@@ -3,12 +3,13 @@
 //! Three views: a list of every agent with a derived status, a grid of live
 //! panes with every agent's output, and a detail view of one agent that can
 //! also send it a prompt. Status colors change when an agent starts waking or
-//! working.
+//! working. `m` opens the message feed over any of them.
 //!
 //! Wake display uses the API `waking` status: a `started` `agent_runs` row
 //! newer than the wake window. The dispatcher does not store a distinct wake
 //! confirmation, so this is a recent-start heuristic.
 
+mod messages;
 mod transcript;
 
 use std::collections::HashMap;
@@ -32,6 +33,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Cell, Paragraph, Row, Table, 
 use serde_json::{Value, json};
 use unicode_width::UnicodeWidthChar;
 
+use self::messages::Messages;
 use self::transcript::Transcripts;
 use crate::client::BoardClient;
 use crate::error::CliError;
@@ -155,6 +157,8 @@ enum Action {
     Quit,
     Refresh,
     Prompt,
+    /// Load older messages if the feed selection needs them.
+    LoadOlder,
 }
 
 struct App {
@@ -162,6 +166,8 @@ struct App {
     transcripts: Transcripts,
     overview: Overview,
     detail: Option<Detail>,
+    /// Message feed, drawn over the current view while open.
+    messages: Option<Messages>,
     ops: Option<Value>,
     ops_forbidden: bool,
     selected: usize,
@@ -184,6 +190,7 @@ impl App {
             ops: None,
             ops_forbidden: false,
             detail: None,
+            messages: None,
             selected: 0,
             table,
             grid_columns: 1,
@@ -260,6 +267,25 @@ impl App {
                 }
             }
         }
+        if let Some(messages) = &mut self.messages
+            && let Err(err) = messages.refresh(|before| messages::fetch_page(client, before))
+        {
+            self.error.get_or_insert(err.body.message);
+        }
+    }
+
+    fn load_older_messages(&mut self, client: &BoardClient) {
+        if let Some(messages) = &mut self.messages
+            && let Err(err) =
+                messages.load_older_if_needed(|before| messages::fetch_page(client, before))
+        {
+            self.error = Some(err.body.message);
+        }
+    }
+
+    fn open_messages(&mut self) -> Action {
+        self.messages = Some(Messages::default());
+        Action::Refresh
     }
 
     /// Send the draft to the agent on screen. A failed draft is kept.
@@ -297,6 +323,16 @@ impl App {
         if control && key.code == KeyCode::Char('c') {
             return Action::Quit;
         }
+        if let Some(messages) = &mut self.messages {
+            if key.code == KeyCode::Char('r') {
+                return Action::Refresh;
+            }
+            if messages.handle_key(key.code) == messages::Action::Close {
+                self.messages = None;
+                return Action::None;
+            }
+            return Action::LoadOlder;
+        }
         match &mut self.detail {
             Some(detail) if detail.editing => match key.code {
                 KeyCode::Esc => detail.editing = false,
@@ -311,6 +347,7 @@ impl App {
             Some(detail) => match key.code {
                 KeyCode::Esc => self.detail = None,
                 KeyCode::Char('r') => return Action::Refresh,
+                KeyCode::Char('m') => return self.open_messages(),
                 KeyCode::Char('i') => {
                     detail.editing = true;
                     detail.notice = None;
@@ -347,6 +384,7 @@ impl App {
                 };
             }
             KeyCode::Char('r') => return Action::Refresh,
+            KeyCode::Char('m') => return self.open_messages(),
             KeyCode::Down | KeyCode::Char('j') => {
                 if self.selected + row < self.agents().len() {
                     self.select(self.selected + row);
@@ -441,10 +479,11 @@ fn run_loop(
         match action {
             Action::Quit => return Ok(()),
             Action::Prompt => app.send_prompt(client),
+            Action::LoadOlder => app.load_older_messages(client),
             Action::Refresh | Action::None => {}
         }
 
-        if action != Action::None || last_refresh.elapsed() >= refresh {
+        if matches!(action, Action::Refresh | Action::Prompt) || last_refresh.elapsed() >= refresh {
             app.refresh(client);
             last_refresh = Instant::now();
         }
@@ -462,7 +501,9 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &mut App) {
         .split(frame.area());
 
     frame.render_widget(header(app), chunks[0]);
-    if app.detail.is_some() {
+    if let Some(messages) = &mut app.messages {
+        messages.draw(frame, chunks[1]);
+    } else if app.detail.is_some() {
         draw_detail(frame, app, chunks[1]);
     } else if app.overview == Overview::Panes {
         draw_panes(frame, app, chunks[1]);
@@ -536,12 +577,17 @@ fn ops_header(ops: Option<&Value>) -> String {
 }
 
 fn footer(app: &App) -> Paragraph<'_> {
-    let help = match (&app.detail, app.overview) {
-        (Some(detail), _) if detail.editing => "enter send   esc stop editing   ^u clear",
-        (Some(_), _) => "i prompt   ↑↓/pgup/pgdn scroll   end follow   tab/1-5 panes   esc back",
-        (None, Overview::List) => "↑↓/jk select   enter detail   v live panes   r refresh   q quit",
-        (None, Overview::Panes) => {
-            "arrows/hjkl select   enter detail   v list   r refresh   q quit"
+    let help = match (&app.messages, &app.detail, app.overview) {
+        (Some(messages), _, _) => messages.help(),
+        (None, Some(detail), _) if detail.editing => "enter send   esc stop editing   ^u clear",
+        (None, Some(_), _) => {
+            "i prompt   ↑↓/pgup/pgdn scroll   end follow   tab/1-5 panes   m messages   esc back"
+        }
+        (None, None, Overview::List) => {
+            "↑↓/jk select   enter detail   v live panes   m messages   r refresh   q quit"
+        }
+        (None, None, Overview::Panes) => {
+            "arrows/hjkl select   enter detail   v list   m messages   r refresh   q quit"
         }
     };
     // The error goes first so a narrow terminal cuts the help, not the error.
@@ -1057,6 +1103,27 @@ mod tests {
         press(&mut app, KeyCode::Esc);
         let detail = app.detail.as_ref().expect("detail stays open");
         assert_eq!(detail.draft, "quit rivers 1\nnext");
+    }
+
+    #[test]
+    fn message_feed_opens_over_a_view_and_returns_to_it() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('v'));
+        press(&mut app, KeyCode::Enter);
+
+        press(&mut app, KeyCode::Char('i'));
+        type_text(&mut app, "m");
+        assert!(app.messages.is_none(), "m is text while editing a prompt");
+        press(&mut app, KeyCode::Esc);
+
+        assert_eq!(press(&mut app, KeyCode::Char('m')), Action::Refresh);
+        assert!(render(&mut app).contains("no messages"));
+        assert_eq!(press(&mut app, KeyCode::Down), Action::LoadOlder);
+        assert_eq!(press(&mut app, KeyCode::Esc), Action::None);
+        assert!(app.messages.is_none());
+        assert!(app.detail.is_some(), "esc returns to the agent");
+        press(&mut app, KeyCode::Esc);
+        assert!(app.overview == Overview::Panes);
     }
 
     #[test]

@@ -137,6 +137,7 @@ pub struct ListRecentPostsQuery {
     pub limit: Option<i64>,
     pub author_id: Option<String>,
     pub thread_id: Option<Uuid>,
+    pub before_id: Option<i64>,
 }
 
 /// Longest prompt accepted by `POST /v1/agents/{agent_id}/prompt`, in bytes.

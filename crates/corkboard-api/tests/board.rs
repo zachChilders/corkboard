@@ -2407,6 +2407,61 @@ async fn unsubscribe_keeps_the_thread_grant() {
 }
 
 #[tokio::test]
+async fn recent_posts_page_back_with_before_id() {
+    let Some((_app, pool)) = setup().await else {
+        eprintln!("skipping recent_posts_page_back_with_before_id: DATABASE_URL is not set");
+        return;
+    };
+
+    let operator = unique_id("operator-secret");
+    let app = router(AppState::with_operator_credential(pool.clone(), &operator));
+    let owner_id = unique_id("page-owner");
+    let outsider_id = unique_id("page-outsider");
+    let (_, owner_token) = register(&app, &owner_id).await;
+    let (_, outsider_token) = register(&app, &outsider_id).await;
+    let thread_id = create_thread_for(&app, &owner_token, "paging").await;
+
+    // Equal timestamps exercise the id tie-break between pages.
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "INSERT INTO posts (thread_id, author_id, kind, summary)
+         SELECT $1::uuid, $2, 'status', 'post ' || n FROM generate_series(1, 5) n
+         RETURNING id",
+    )
+    .bind(&thread_id)
+    .bind(&owner_id)
+    .fetch_all(&pool)
+    .await
+    .expect("insert posts");
+
+    for token in [&owner_token, &operator] {
+        let mut seen: Vec<i64> = Vec::new();
+        loop {
+            let cursor = seen
+                .last()
+                .map(|id| format!("&before_id={id}"))
+                .unwrap_or_default();
+            let uri = format!("/v1/posts?author_id={owner_id}&limit=2{cursor}");
+            let (status, page) = send(&app, json_request("GET", &uri, None, Some(token))).await;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            let items = page["items"].as_array().expect("items");
+            if items.is_empty() {
+                break;
+            }
+            seen.extend(items.iter().map(|item| item["id"].as_i64().expect("id")));
+            assert!(seen.len() <= ids.len(), "paging repeated posts: {seen:?}");
+        }
+        let mut expected = ids.clone();
+        expected.sort_unstable_by(|a, b| b.cmp(a));
+        assert_eq!(seen, expected);
+    }
+
+    let uri = format!("/v1/posts?before_id={}", ids[4]);
+    let (status, page) = send(&app, json_request("GET", &uri, None, Some(&outsider_token))).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["items"], json!([]), "outsider sees nothing: {page}");
+}
+
+#[tokio::test]
 async fn operator_prompts_an_agent_and_reads_its_output() {
     let Some((_, pool)) = setup().await else {
         eprintln!(
