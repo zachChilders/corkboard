@@ -82,6 +82,50 @@ pub async fn mark_prompts_delivered(pool: &PgPool, ids: &[Uuid]) -> Result<(), s
     Ok(())
 }
 
+/// Record dispatcher heartbeat and Kafka consumer lag for operator reads.
+pub async fn record_progress(
+    pool: &PgPool,
+    consumer_group: &str,
+    topic: &str,
+    last_event_id: Option<Uuid>,
+    lag_messages: Option<i64>,
+    progressed: bool,
+) -> Result<(), sqlx::Error> {
+    let lag_known = lag_messages.is_some();
+    let lag_messages = lag_messages.unwrap_or(0).max(0);
+    sqlx::query(
+        "INSERT INTO dispatcher_progress (
+             singleton, last_seen_at, last_progress_at, last_event_id,
+             lag_messages, lag_known, consumer_group, topic
+         )
+         VALUES (
+             true, now(),
+             CASE WHEN $5 OR ($4 AND $3 = 0) THEN now() ELSE NULL END,
+             $1, $3, $4, $2, $6
+         )
+         ON CONFLICT (singleton) DO UPDATE SET
+             last_seen_at = now(),
+             last_progress_at = CASE
+                 WHEN $5 OR ($4 AND $3 = 0) THEN now()
+                 ELSE dispatcher_progress.last_progress_at
+             END,
+             last_event_id = COALESCE($1, dispatcher_progress.last_event_id),
+             lag_messages = CASE WHEN $4 THEN $3 ELSE dispatcher_progress.lag_messages END,
+             lag_known = $4,
+             consumer_group = $2,
+             topic = $6",
+    )
+    .bind(last_event_id)
+    .bind(consumer_group)
+    .bind(lag_messages)
+    .bind(lag_known)
+    .bind(progressed)
+    .bind(topic)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Count `agent_runs` rows for one agent. Tests use this to assert dedupe.
 #[cfg(test)]
 pub async fn run_count_for_agent(pool: &PgPool, agent_id: &str) -> Result<i64, sqlx::Error> {

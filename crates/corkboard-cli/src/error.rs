@@ -21,6 +21,8 @@ pub const EXIT_CONFLICT: i32 = 6;
 pub const EXIT_HTTP: i32 = 7;
 /// Transport failure talking to the board API.
 pub const EXIT_TRANSPORT: i32 = 8;
+/// Operator alerts reported one or more unhealthy signals.
+pub const EXIT_UNHEALTHY: i32 = 9;
 
 /// JSON error written to stdout when a command fails.
 #[derive(Debug, Clone, Serialize)]
