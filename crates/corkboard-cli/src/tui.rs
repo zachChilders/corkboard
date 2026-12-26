@@ -39,6 +39,7 @@ use self::theme::{Role, Theme};
 use self::transcript::Transcripts;
 use crate::client::BoardClient;
 use crate::error::CliError;
+use crate::update::RunningExe;
 
 const FLASH_FOR: Duration = Duration::from_secs(4);
 /// Smallest useful pane. The grid scrolls rather than shrink below this.
@@ -122,6 +123,7 @@ pub fn run(client: &BoardClient, refresh_ms: u64, theme: &str) -> Result<(), Cli
         return Err(CliError::usage("refresh_ms must be at least 200"));
     }
 
+    let exe = RunningExe::capture();
     enable_raw_mode().map_err(|err| CliError::internal(format!("raw mode: {err}")))?;
     let mut stdout = stdout();
     execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)
@@ -135,6 +137,7 @@ pub fn run(client: &BoardClient, refresh_ms: u64, theme: &str) -> Result<(), Cli
         client,
         Duration::from_millis(refresh_ms),
         App::new(themes, theme),
+        exe.as_ref(),
     );
 
     disable_raw_mode().ok();
@@ -145,7 +148,17 @@ pub fn run(client: &BoardClient, refresh_ms: u64, theme: &str) -> Result<(), Cli
     )
     .ok();
     terminal.show_cursor().ok();
-    result
+    match (result?, exe) {
+        (Exit::Reload, Some(exe)) => Err(exe.restart()),
+        _ => Ok(()),
+    }
+}
+
+/// Why the event loop ended.
+enum Exit {
+    Quit,
+    /// Continue in the CLI build that replaced this one.
+    Reload,
 }
 
 /// Tab of the detail view.
@@ -245,6 +258,7 @@ impl Detail {
 enum Action {
     None,
     Quit,
+    Reload,
     Refresh,
     Prompt,
     /// Load older messages if the feed selection needs them.
@@ -268,6 +282,8 @@ struct App {
     /// Columns in the pane grid when it was last drawn.
     grid_columns: usize,
     error: Option<String>,
+    /// A newer CLI build has been installed since this monitor started.
+    update_ready: bool,
     previous_status: HashMap<String, String>,
     flash_until: HashMap<String, Instant>,
 }
@@ -290,6 +306,7 @@ impl App {
             table,
             grid_columns: 1,
             error: None,
+            update_ready: false,
             previous_status: HashMap::new(),
             flash_until: HashMap::new(),
         }
@@ -419,6 +436,9 @@ impl App {
             return Action::Quit;
         }
         let editing = self.messages.is_none() && self.detail.as_ref().is_some_and(|d| d.editing);
+        if self.update_ready && !editing && key.code == KeyCode::Char('u') {
+            return Action::Reload;
+        }
         if !editing && key.code == KeyCode::Char('t') {
             self.theme = (self.theme + 1) % self.themes.len();
             return Action::None;
@@ -558,11 +578,13 @@ fn run_loop(
     client: &BoardClient,
     refresh: Duration,
     mut app: App,
-) -> Result<(), CliError> {
+    exe: Option<&RunningExe>,
+) -> Result<Exit, CliError> {
     app.refresh(client);
     let mut last_refresh = Instant::now();
 
     loop {
+        app.update_ready = exe.is_some_and(RunningExe::replaced);
         terminal
             .draw(|frame| draw(frame, &mut app))
             .map_err(|err| CliError::internal(format!("draw: {err}")))?;
@@ -577,7 +599,8 @@ fn run_loop(
             }
         }
         match action {
-            Action::Quit => return Ok(()),
+            Action::Quit => return Ok(Exit::Quit),
+            Action::Reload => return Ok(Exit::Reload),
             Action::Prompt => app.send_prompt(client),
             Action::LoadOlder => app.load_older_messages(client),
             Action::Refresh | Action::None => {}
@@ -648,10 +671,14 @@ fn header(app: &App) -> Paragraph<'static> {
     } else {
         ops_header(app.ops.as_ref())
     };
-    Paragraph::new(vec![Line::from(spans), ops]).block(panel(Line::from(vec![
+    let mut title = vec![
         Span::raw("monitor"),
         dim(format!("  theme {}", app.themes[app.theme].name)),
-    ])))
+    ];
+    if app.update_ready {
+        title.push(bold("  CLI updated, press u to reload", Role::Title));
+    }
+    Paragraph::new(vec![Line::from(spans), ops]).block(panel(Line::from(title)))
 }
 
 /// Operator signals, red when the API reports it unhealthy.
@@ -1233,6 +1260,23 @@ mod tests {
         press(&mut app, KeyCode::Esc);
         let detail = app.detail.as_ref().expect("detail stays open");
         assert_eq!(detail.draft, "quit rivers 1\nnext");
+    }
+
+    #[test]
+    fn u_reloads_only_after_an_update_and_not_while_typing() {
+        let mut app = app();
+        assert_eq!(press(&mut app, KeyCode::Char('u')), Action::None);
+        assert!(!render(&mut app).contains("press u to reload"));
+
+        app.update_ready = true;
+        assert!(render(&mut app).contains("press u to reload"));
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('i'));
+        type_text(&mut app, "u");
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(press(&mut app, KeyCode::Char('u')), Action::Reload);
+        press(&mut app, KeyCode::Char('m'));
+        assert_eq!(press(&mut app, KeyCode::Char('u')), Action::Reload);
     }
 
     #[test]

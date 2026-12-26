@@ -16,6 +16,7 @@ pub mod error;
 pub mod format;
 pub mod human;
 pub mod tui;
+pub mod update;
 
 pub use cli::{CliRun, run_from};
 pub use error::{
