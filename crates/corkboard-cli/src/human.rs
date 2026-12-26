@@ -417,6 +417,10 @@ pub struct MonitorArgs {
     /// Refresh interval in milliseconds
     #[arg(long, default_value_t = 1000)]
     pub refresh_ms: u64,
+
+    /// Built-in theme name, or the path of a base16 scheme file
+    #[arg(long, env = "CORKBOARD_THEME", default_value = "terminal")]
+    pub theme: String,
 }
 
 pub struct HumanResult {
