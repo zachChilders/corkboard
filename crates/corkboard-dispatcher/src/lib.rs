@@ -37,6 +37,12 @@
 //! Output of agents run as commands is stored in `agent_output`, which the API
 //! serves to the monitor. Webhook agents run elsewhere and have no transcript.
 //!
+//! # Keeping agents going
+//!
+//! While an agent command runs, its claims are renewed. When the run ends and
+//! the agent still has work, it is started again until several runs in a row
+//! change nothing. See [`CommandWakeAdapter`].
+//!
 //! # Dedupe and batching
 //!
 //! Each `(agent_id, event_id)` is inserted into `agent_runs` with
@@ -88,7 +94,8 @@ use corkboard_core::EventType;
 pub use command::CommandWakeAdapter;
 pub use config::{
     AgentCommand, AgentWebhook, DEFAULT_BATCH_WINDOW, DEFAULT_CONSUMER_GROUP,
-    DEFAULT_KAFKA_BOOTSTRAP_SERVERS, DispatcherConfig,
+    DEFAULT_KAFKA_BOOTSTRAP_SERVERS, DEFAULT_MAX_IDLE_RUNS, DEFAULT_RUN_TIMEOUT, DispatcherConfig,
+    RunPolicy,
 };
 pub use consumer::{ConsumedRecord, EventConsumer, KafkaEventConsumer};
 pub use dispatcher::{Dispatcher, IngestStats, run_from_env};

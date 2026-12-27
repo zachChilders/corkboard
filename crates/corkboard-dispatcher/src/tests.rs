@@ -14,7 +14,10 @@ use crate::error::DispatchError;
 use crate::message::BoardEvent;
 use crate::store::run_count_for_agent;
 use crate::wake::{LoggingWakeAdapter, RecordingWakeAdapter};
-use crate::{AgentCommand, CommandWakeAdapter, Dispatcher, wakes_subscribers};
+use crate::{
+    AgentCommand, CommandWakeAdapter, Dispatcher, RunPolicy, WakeAdapter, WakeRequest,
+    wakes_subscribers,
+};
 use corkboard_core::EventType;
 
 /// Serialize database tests so one `recover` pass cannot wake another test's
@@ -738,9 +741,10 @@ sleep 0.2; echo oops >&2; sleep 0.2; exit 3"#;
             command: vec!["/bin/sh".to_owned(), "-c".to_owned(), script.to_owned()],
             cwd: None,
             env: [("CORKBOARD_CREDENTIAL".to_owned(), "s3cr3t".to_owned())].into(),
+            restart: true,
         },
     )];
-    let wake = CommandWakeAdapter::new(commands.into()).with_transcripts(pool.clone());
+    let wake = CommandWakeAdapter::new(commands.into()).with_pool(pool.clone());
     let mut dispatcher = Dispatcher::with_batch_window(pool.clone(), wake, Duration::ZERO);
     dispatcher.ingest(&event, None).await.expect("ingest");
     dispatcher.flush_all().await.expect("flush");
@@ -772,5 +776,218 @@ sleep 0.2; echo oops >&2; sleep 0.2; exit 3"#;
             ("stderr", "oops"),
             ("status", "run failed: exit status: 3"),
         ]
+    );
+}
+
+/// An agent whose command is `script`, granted a thread with `tasks` open tasks.
+async fn worker(
+    pool: &PgPool,
+    script: &str,
+    tasks: usize,
+    restart: bool,
+    policy: RunPolicy,
+) -> (String, Vec<Uuid>, CommandWakeAdapter) {
+    let agent_id = unique_agent_id("worker");
+    insert_agent(pool, &agent_id).await;
+    let thread_id = insert_thread(pool, &agent_id).await;
+    sqlx::query("INSERT INTO thread_grants (agent_id, thread_id) VALUES ($1, $2)")
+        .bind(&agent_id)
+        .bind(thread_id)
+        .execute(pool)
+        .await
+        .expect("grant thread");
+    let mut task_ids = Vec::new();
+    for _ in 0..tasks {
+        let task_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO tasks (id, thread_id, spec) VALUES ($1, $2, '{}')")
+            .bind(task_id)
+            .bind(thread_id)
+            .execute(pool)
+            .await
+            .expect("insert task");
+        task_ids.push(task_id);
+    }
+    let commands = [(
+        agent_id.clone(),
+        AgentCommand {
+            command: vec!["/bin/sh".to_owned(), "-c".to_owned(), script.to_owned()],
+            cwd: None,
+            env: Default::default(),
+            restart,
+        },
+    )];
+    let wake = CommandWakeAdapter::new(commands.into())
+        .with_policy(policy)
+        .with_pool(pool.clone());
+    (agent_id, task_ids, wake)
+}
+
+fn quick_policy() -> RunPolicy {
+    RunPolicy {
+        idle_delay: Duration::from_millis(100),
+        ..RunPolicy::default()
+    }
+}
+
+fn wake_request(agent_id: &str) -> WakeRequest {
+    WakeRequest {
+        agent_id: agent_id.to_owned(),
+        thread_ids: Vec::new(),
+        event_ids: Vec::new(),
+        prompts: Vec::new(),
+        unfinished: Default::default(),
+    }
+}
+
+async fn output_count(pool: &PgPool, agent_id: &str, body: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM agent_output WHERE agent_id = $1 AND body = $2")
+        .bind(agent_id)
+        .bind(body)
+        .fetch_one(pool)
+        .await
+        .expect("count output")
+}
+
+async fn notes(pool: &PgPool, agent_id: &str) -> Vec<String> {
+    sqlx::query_scalar("SELECT body FROM agent_notes WHERE agent_id = $1 ORDER BY id")
+        .bind(agent_id)
+        .fetch_all(pool)
+        .await
+        .expect("read notes")
+}
+
+async fn wait_until_idle(wake: &CommandWakeAdapter) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !wake.is_idle() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("agent stops");
+}
+
+#[tokio::test]
+async fn agent_restarts_until_its_tasks_are_finished() {
+    let Some(pool) = pool_from_env().await else {
+        eprintln!("skipping agent_restarts_until_its_tasks_are_finished: DATABASE_URL is not set");
+        return;
+    };
+    // Each run lasts until the test finishes one task, like an agent that
+    // stops after every task.
+    let (agent_id, tasks, wake) =
+        worker(&pool, "cat; echo; sleep 0.6", 4, true, quick_policy()).await;
+    wake.wake(&wake_request(&agent_id)).await.expect("wake");
+    for (finished, task_id) in tasks.iter().enumerate() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while output_count(&pool, &agent_id, "run started").await <= finished as i64 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("agent is started again");
+        sqlx::query("UPDATE tasks SET status = 'done' WHERE id = $1")
+            .bind(task_id)
+            .execute(&pool)
+            .await
+            .expect("finish task");
+    }
+    wait_until_idle(&wake).await;
+
+    assert!(notes(&pool, &agent_id).await.is_empty());
+    let first_input: String = sqlx::query_scalar(
+        "SELECT body FROM agent_output WHERE agent_id = $1 AND kind = 'text' ORDER BY id LIMIT 1",
+    )
+    .bind(&agent_id)
+    .fetch_one(&pool)
+    .await
+    .expect("read wakeup");
+    let first_input: Value = serde_json::from_str(&first_input).expect("wakeup JSON");
+    assert_eq!(
+        first_input["unfinished"]["open"].as_array().unwrap().len(),
+        4
+    );
+}
+
+#[tokio::test]
+async fn agent_that_makes_no_progress_is_stopped_with_one_note() {
+    let Some(pool) = pool_from_env().await else {
+        eprintln!(
+            "skipping agent_that_makes_no_progress_is_stopped_with_one_note: DATABASE_URL is not set"
+        );
+        return;
+    };
+    let (agent_id, _, wake) =
+        worker(&pool, "echo 'Should I proceed?'", 1, true, quick_policy()).await;
+    wake.wake(&wake_request(&agent_id)).await.expect("wake");
+    wait_until_idle(&wake).await;
+    assert_eq!(output_count(&pool, &agent_id, "run started").await, 3);
+    assert_eq!(notes(&pool, &agent_id).await.len(), 1);
+
+    // An unrelated event runs it once more, without repeating the note.
+    wake.wake(&wake_request(&agent_id)).await.expect("wake");
+    wait_until_idle(&wake).await;
+    assert_eq!(output_count(&pool, &agent_id, "run started").await, 4);
+    assert_eq!(notes(&pool, &agent_id).await.len(), 1);
+
+    // A prompt gives it a fresh set of runs.
+    let mut prompted = wake_request(&agent_id);
+    prompted.prompts.push("yes, proceed".to_owned());
+    wake.wake(&prompted).await.expect("wake");
+    wait_until_idle(&wake).await;
+    assert_eq!(output_count(&pool, &agent_id, "run started").await, 7);
+}
+
+#[tokio::test]
+async fn agent_with_restart_off_runs_once() {
+    let Some(pool) = pool_from_env().await else {
+        eprintln!("skipping agent_with_restart_off_runs_once: DATABASE_URL is not set");
+        return;
+    };
+    let (agent_id, _, wake) = worker(&pool, "true", 1, false, quick_policy()).await;
+    wake.wake(&wake_request(&agent_id)).await.expect("wake");
+    wait_until_idle(&wake).await;
+    assert_eq!(output_count(&pool, &agent_id, "run started").await, 1);
+    assert!(notes(&pool, &agent_id).await.is_empty());
+}
+
+#[tokio::test]
+async fn running_agent_keeps_its_claim_and_a_hung_run_is_stopped() {
+    let Some(pool) = pool_from_env().await else {
+        eprintln!(
+            "skipping running_agent_keeps_its_claim_and_a_hung_run_is_stopped: DATABASE_URL is not set"
+        );
+        return;
+    };
+    let policy = RunPolicy {
+        max_idle_runs: 0,
+        run_timeout: Some(Duration::from_secs(1)),
+        ..RunPolicy::default()
+    };
+    let (agent_id, tasks, wake) = worker(&pool, "exec sleep 600", 1, true, policy).await;
+    sqlx::query(
+        "UPDATE tasks SET status = 'claimed', claimed_by = $2, claim_version = 1,
+             lease_until = now() + interval '5 seconds'
+         WHERE id = $1",
+    )
+    .bind(tasks[0])
+    .bind(&agent_id)
+    .execute(&pool)
+    .await
+    .expect("claim task");
+
+    wake.wake(&wake_request(&agent_id)).await.expect("wake");
+    wait_until_idle(&wake).await;
+
+    let renewed: bool = sqlx::query_scalar(
+        "SELECT lease_until > now() + interval '30 seconds' FROM tasks WHERE id = $1",
+    )
+    .bind(tasks[0])
+    .fetch_one(&pool)
+    .await
+    .expect("read lease");
+    assert!(renewed);
+    assert_eq!(
+        output_count(&pool, &agent_id, "run timed out and was stopped").await,
+        1
     );
 }

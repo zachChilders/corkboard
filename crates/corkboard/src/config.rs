@@ -193,6 +193,9 @@ Environment:
   CORKBOARD_SWEEP_INTERVAL_SECS  Sweeper interval, 10 to 30 seconds, default 15
   CORKBOARD_WAKE_COMMANDS        Commands that start local agents (JSON)
   CORKBOARD_WAKE_WEBHOOKS        Grok Bot routine webhooks (JSON)
+  CORKBOARD_MAX_IDLE_RUNS        Runs without progress before an agent is left stopped, default 3
+  CORKBOARD_RUN_TIMEOUT_SECS     Longest run of a local agent, default 7200; 0 for no limit
+  CORKBOARD_HOP_LIMIT            Posts allowed on a thread, default 32
 
 The default `all` mode starts a single relay. Do not run a second relay
 alongside it. See docs/runtime.md.

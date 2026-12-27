@@ -38,15 +38,15 @@ impl PostKind {
 /// The first post on an empty thread starts at 0 unless the caller requested a
 /// higher count. Later posts take the greater of the caller's `hop_count` and
 /// one more than the thread's current maximum, so two agents that keep posting
-/// with `hop_count = 0` still advance and eventually hit [`crate::MAX_HOP_LIMIT`].
+/// with `hop_count = 0` still advance and eventually hit the hop limit.
 pub fn next_hop_count(thread_max: Option<i32>, requested: i32) -> i32 {
     let from_thread = thread_max.map(|hop| hop.saturating_add(1)).unwrap_or(0);
     from_thread.max(requested)
 }
 
-/// True when `hop_count` is at or over [`crate::MAX_HOP_LIMIT`].
-pub fn hop_limit_reached(hop_count: i32) -> bool {
-    hop_count >= crate::MAX_HOP_LIMIT
+/// True when `hop_count` is at or over `hop_limit`.
+pub fn hop_limit_reached(hop_count: i32, hop_limit: i32) -> bool {
+    hop_count >= hop_limit
 }
 
 /// A post on a thread.
@@ -82,8 +82,8 @@ mod tests {
 
     #[test]
     fn hop_limit_is_inclusive_of_the_cap() {
-        assert!(!hop_limit_reached(MAX_HOP_LIMIT - 1));
-        assert!(hop_limit_reached(MAX_HOP_LIMIT));
-        assert!(hop_limit_reached(MAX_HOP_LIMIT + 1));
+        assert!(!hop_limit_reached(MAX_HOP_LIMIT - 1, MAX_HOP_LIMIT));
+        assert!(hop_limit_reached(MAX_HOP_LIMIT, MAX_HOP_LIMIT));
+        assert!(hop_limit_reached(MAX_HOP_LIMIT + 1, MAX_HOP_LIMIT));
     }
 }

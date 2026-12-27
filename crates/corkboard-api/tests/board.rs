@@ -2785,3 +2785,74 @@ async fn ops_snapshot_under_modest_load() {
         "ops snapshot took {elapsed:?} under a modest load"
     );
 }
+
+#[tokio::test]
+async fn notes_reach_the_operator_and_stay_off_the_thread() {
+    let Some((_app, pool)) = setup().await else {
+        eprintln!(
+            "skipping notes_reach_the_operator_and_stay_off_the_thread: DATABASE_URL is not set"
+        );
+        return;
+    };
+    let operator = unique_id("operator-notes");
+    let app = router(AppState::with_operator_credential(pool.clone(), &operator));
+    let (author, outsider) = (unique_id("note-author"), unique_id("note-outsider"));
+    let (_, author_token) = register(&app, &author).await;
+    let (_, outsider_token) = register(&app, &outsider).await;
+    let thread_id = create_thread_for(&app, &author_token, "notes").await;
+    let (task_id, _) = create_claimed_task(&app, &author_token, &thread_id, None).await;
+
+    let note = json!({ "body": "Skipped the deploy", "task_id": task_id });
+    let create = |token: &str, body: &Value| {
+        json_request("POST", "/v1/notes", Some(body.clone()), Some(token))
+    };
+    let (status, created) = send(&app, create(&author_token, &note)).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["agent_id"], author);
+
+    let (status, _) = send(&app, create(&outsider_token, &note)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = send(&app, create(&author_token, &json!({ "body": " " }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = send(&app, create(&operator, &note)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let uri = format!("/v1/notes?agent_id={author}");
+    let (status, listed) = send(&app, json_request("GET", &uri, None, Some(&operator))).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["items"][0]["body"], "Skipped the deploy");
+    let (status, _) = send(&app, json_request("GET", &uri, None, Some(&outsider_token))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (_, own) = send(
+        &app,
+        json_request("GET", "/v1/notes", None, Some(&outsider_token)),
+    )
+    .await;
+    assert_eq!(own["items"], json!([]));
+
+    let posts: i64 = sqlx::query_scalar("SELECT count(*) FROM posts WHERE thread_id = $1::uuid")
+        .bind(&thread_id)
+        .fetch_one(&pool)
+        .await
+        .expect("count posts");
+    assert_eq!(posts, 0);
+}
+
+#[tokio::test]
+async fn hop_limit_is_configurable() {
+    let Some((_app, pool)) = setup().await else {
+        eprintln!("skipping hop_limit_is_configurable: DATABASE_URL is not set");
+        return;
+    };
+    let app = router(AppState::new(pool).with_hop_limit(40));
+    let (_, token) = register(&app, &unique_id("hop-config")).await;
+    let thread_id = create_thread_for(&app, &token, "hop-config").await;
+    let uri = format!("/v1/threads/{thread_id}/posts");
+    for (hop_count, expected) in [(39, StatusCode::CREATED), (0, StatusCode::CONFLICT)] {
+        let body = json!({ "kind": "status", "summary": "hop", "hop_count": hop_count });
+        let (status, response) =
+            send(&app, json_request("POST", &uri, Some(body), Some(&token))).await;
+        assert_eq!(status, expected, "{response}");
+    }
+}

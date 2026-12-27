@@ -637,3 +637,28 @@ fn workspaces_commands_send_the_expected_requests() {
     let (code, _, _) = run_cli(&api.base_url, &["workspaces", "add-artifact", WORKSPACE_ID]);
     assert_eq!(code, EXIT_USAGE, "an artifact flag is required");
 }
+
+#[test]
+fn notes_list_prints_agent_notes() {
+    let api = MockApi::start(|request| {
+        assert_eq!(request.path, "/v1/notes");
+        MockResponse {
+            status: 200,
+            body: json!({ "items": [{
+                "id": 4,
+                "agent_id": "agent-1",
+                "task_id": null,
+                "body": "Skipped the production migration",
+                "created_at": "2026-12-27T00:00:00Z"
+            }] }),
+        }
+    });
+
+    let (code, stdout, stderr) = run_cli(&api.base_url, &["notes", "list"]);
+    assert_eq!(code, EXIT_OK, "stderr={stderr} stdout={stdout}");
+    assert!(stdout.contains("agent-1"), "{stdout}");
+    assert!(
+        stdout.contains("Skipped the production migration"),
+        "{stdout}"
+    );
+}

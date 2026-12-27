@@ -21,6 +21,12 @@ pub const DEFAULT_CONSUMER_GROUP: &str = "corkboard-dispatcher";
 /// Default window used to collapse a burst of events into one wakeup.
 pub const DEFAULT_BATCH_WINDOW: Duration = Duration::from_millis(1000);
 
+/// Default runs in a row without progress before an agent is left stopped.
+pub const DEFAULT_MAX_IDLE_RUNS: u32 = 3;
+
+/// Default longest run of one agent command.
+pub const DEFAULT_RUN_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
+
 /// Per-agent Grok Bot routine webhook.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct AgentWebhook {
@@ -45,6 +51,37 @@ pub struct AgentCommand {
     /// Extra environment variables, such as `CORKBOARD_CREDENTIAL`.
     #[serde(default)]
     pub env: HashMap<String, String>,
+    /// Start the agent again when a run ends with work left. Defaults to true.
+    #[serde(default = "enabled")]
+    pub restart: bool,
+}
+
+fn enabled() -> bool {
+    true
+}
+
+/// How the dispatcher keeps agent commands going.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunPolicy {
+    /// Runs in a row without progress before the agent is left stopped. Zero
+    /// never restarts an agent.
+    pub max_idle_runs: u32,
+    /// Kill a run that lasts longer than this. `None` never does.
+    pub run_timeout: Option<Duration>,
+    /// Wait before restarting after a run that made no progress.
+    pub idle_delay: Duration,
+}
+
+impl Default for RunPolicy {
+    fn default() -> Self {
+        Self {
+            max_idle_runs: DEFAULT_MAX_IDLE_RUNS,
+            run_timeout: Some(DEFAULT_RUN_TIMEOUT),
+            // Shorter than the lease renewed when a run ends, so a claim
+            // survives the wait.
+            idle_delay: Duration::from_secs(30),
+        }
+    }
 }
 
 /// Runtime settings loaded from the environment.
@@ -64,6 +101,8 @@ pub struct DispatcherConfig {
     pub wake_webhooks: HashMap<String, AgentWebhook>,
     /// Per-agent command map from `CORKBOARD_WAKE_COMMANDS`.
     pub wake_commands: HashMap<String, AgentCommand>,
+    /// Restart and timeout rules for agents run as commands.
+    pub run_policy: RunPolicy,
 }
 
 impl DispatcherConfig {
@@ -79,6 +118,8 @@ impl DispatcherConfig {
     /// | `CORKBOARD_DISPATCHER_BATCH_WINDOW_MS` | 1000 |
     /// | `CORKBOARD_WAKE_WEBHOOKS` | unset |
     /// | `CORKBOARD_WAKE_COMMANDS` | unset |
+    /// | `CORKBOARD_MAX_IDLE_RUNS` | [`DEFAULT_MAX_IDLE_RUNS`] |
+    /// | `CORKBOARD_RUN_TIMEOUT_SECS` | [`DEFAULT_RUN_TIMEOUT`] |
     ///
     /// With both wake maps unset, wakeups are only logged.
     pub fn from_env() -> Result<Self, DispatchError> {
@@ -141,8 +182,28 @@ impl DispatcherConfig {
             )?,
             wake_webhooks,
             wake_commands,
+            run_policy: run_policy_from(|name| std::env::var(name).ok())?,
         })
     }
+}
+
+fn run_policy_from(var: impl Fn(&str) -> Option<String>) -> Result<RunPolicy, DispatchError> {
+    let number = |name: &str| match var(name) {
+        Some(value) if !value.trim().is_empty() => {
+            value.trim().parse::<u32>().map(Some).map_err(|_| {
+                DispatchError::Config(format!("{name} must be an unsigned integer, got {value}"))
+            })
+        }
+        _ => Ok(None),
+    };
+    let mut policy = RunPolicy::default();
+    if let Some(runs) = number("CORKBOARD_MAX_IDLE_RUNS")? {
+        policy.max_idle_runs = runs;
+    }
+    if let Some(secs) = number("CORKBOARD_RUN_TIMEOUT_SECS")? {
+        policy.run_timeout = (secs > 0).then(|| Duration::from_secs(secs.into()));
+    }
+    Ok(policy)
 }
 
 fn duration_ms_from_env(name: &str, default: Duration) -> Result<Duration, DispatchError> {
@@ -195,7 +256,7 @@ fn wake_webhooks_from_env() -> Result<HashMap<String, AgentWebhook>, DispatchErr
 fn parse_wake_commands(value: &str) -> Result<HashMap<String, AgentCommand>, DispatchError> {
     let parsed: HashMap<String, AgentCommand> = serde_json::from_str(value).map_err(|error| {
         DispatchError::Config(format!(
-            "CORKBOARD_WAKE_COMMANDS must be a JSON object of agent_id to {{command, cwd?, env?}}: {error}"
+            "CORKBOARD_WAKE_COMMANDS must be a JSON object of agent_id to {{command, cwd?, env?, restart?}}: {error}"
         ))
     })?;
     for (agent_id, target) in &parsed {
@@ -228,9 +289,29 @@ mod tests {
     }
 
     #[test]
+    fn run_policy_reads_overrides() {
+        assert_eq!(run_policy_from(|_| None).unwrap(), RunPolicy::default());
+        let policy = run_policy_from(|name| {
+            Some(
+                if name == "CORKBOARD_MAX_IDLE_RUNS" {
+                    "5"
+                } else {
+                    "0"
+                }
+                .to_owned(),
+            )
+        })
+        .unwrap();
+        assert_eq!(policy.max_idle_runs, 5);
+        assert_eq!(policy.run_timeout, None);
+        assert!(run_policy_from(|_| Some("-1".to_owned())).is_err());
+    }
+
+    #[test]
     fn command_json_requires_a_program() {
         let parsed = parse_wake_commands(r#"{"agent-1":{"command":["agent","run"]}}"#).unwrap();
         assert_eq!(parsed["agent-1"].command, ["agent", "run"]);
+        assert!(parsed["agent-1"].restart);
         assert!(parse_wake_commands(r#"{"agent-1":{"command":[]}}"#).is_err());
         assert!(parse_wake_commands(r#"{"agent-1":{"command":[""]}}"#).is_err());
     }

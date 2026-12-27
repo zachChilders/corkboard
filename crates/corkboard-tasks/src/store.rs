@@ -10,7 +10,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::error::TaskError;
-use crate::{ClaimGuard, ClaimTarget};
+use crate::{ClaimGuard, ClaimTarget, HeldClaim, UnfinishedWork};
 
 const TASK_COLUMNS: &str = "id, thread_id, status, spec, claimed_by, claim_version, \
      lease_until, attempts, token_budget, tokens_spent, result, reason, created_at, updated_at";
@@ -159,6 +159,47 @@ pub(crate) async fn heartbeat(
         })
     })
     .await
+}
+
+pub(crate) async fn renew_claims(pool: &PgPool, agent_id: &str) -> Result<u64, TaskError> {
+    let agent_id = require_agent_id(agent_id)?;
+    let result = sqlx::query(
+        "UPDATE tasks
+         SET lease_until = GREATEST(lease_until, now() + ($2 * interval '1 second'))
+         WHERE status = 'claimed' AND claimed_by = $1",
+    )
+    .bind(agent_id)
+    .bind(DEFAULT_LEASE_SECS)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+pub(crate) async fn unfinished_work(
+    pool: &PgPool,
+    agent_id: &str,
+) -> Result<UnfinishedWork, TaskError> {
+    let agent_id = require_agent_id(agent_id)?;
+    let open = sqlx::query_scalar(
+        "SELECT t.id
+         FROM tasks t
+         JOIN thread_grants g ON g.thread_id = t.thread_id AND g.agent_id = $1
+         WHERE t.status = 'open'
+         ORDER BY t.created_at, t.id",
+    )
+    .bind(agent_id)
+    .fetch_all(pool)
+    .await?;
+    let claimed = sqlx::query_as::<_, HeldClaim>(
+        "SELECT id AS task_id, claim_version
+         FROM tasks
+         WHERE status = 'claimed' AND claimed_by = $1
+         ORDER BY created_at, id",
+    )
+    .bind(agent_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(UnfinishedWork { open, claimed })
 }
 
 pub(crate) async fn record_usage(

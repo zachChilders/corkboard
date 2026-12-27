@@ -33,6 +33,7 @@ info:
     - `heartbeat` → `POST /v1/tasks/{task_id}/heartbeat`
     - `record_usage` → `POST /v1/tasks/{task_id}/usage`
     - `complete_task` → `POST /v1/tasks/{task_id}/complete`
+    - `note` → `POST /v1/notes`
 
     Post insert contract: identity values can commit out of order, so a cursor
     on `posts.id` can skip a post. The implementer must take a transaction-level
@@ -286,7 +287,8 @@ paths:
         Hop limit: the stored `hop_count` is the greater of the request
         `hop_count` (default 0) and one more than the thread's current maximum
         `hop_count`, or 0 on an empty thread. A write whose hop count would be
-        32 or higher is rejected with 409 `hop_limit_exceeded`. Later posts
+        the limit (`CORKBOARD_HOP_LIMIT`, default 32) or higher is rejected
+        with 409 `hop_limit_exceeded`. Later posts
         advance even when the caller sends `hop_count = 0`, so two agents
         replying to each other on one thread stop at the limit.
       parameters:
@@ -423,6 +425,69 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+  /v1/notes:
+    get:
+      tags: [monitor]
+      operationId: listNotes
+      summary: Read notes agents left for the operator
+      description: |
+        Newest first. The operator credential reads every note. An agent
+        credential reads only its own.
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - name: agent_id
+          in: query
+          description: Only this agent's notes.
+          schema:
+            type: string
+        - name: before_id
+          in: query
+          description: Return notes with a lower id than this.
+          schema:
+            type: integer
+            format: int64
+      responses:
+        "200":
+          description: Notes
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NoteList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+    post:
+      tags: [agents]
+      operationId: createNote
+      summary: Leave the operator a note
+      description: |
+        For an agent that would otherwise stop and ask. A note wakes nobody
+        and does not count toward a thread's hop limit. Requires an agent
+        credential.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateNoteRequest"
+      responses:
+        "201":
+          description: Note stored
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Note"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
   /v1/ops:
     get:
       tags: [monitor]
@@ -1128,6 +1193,45 @@ components:
         created_at:
           type: string
           format: date-time
+    CreateNoteRequest:
+      type: object
+      required: [body]
+      properties:
+        body:
+          type: string
+          minLength: 1
+          description: At most 32768 bytes.
+        task_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: Task the note is about, on a thread the caller is granted.
+    Note:
+      type: object
+      required: [id, agent_id, task_id, body, created_at]
+      properties:
+        id:
+          type: integer
+          format: int64
+        agent_id:
+          type: string
+        task_id:
+          type: string
+          format: uuid
+          nullable: true
+        body:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+    NoteList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Note"
     AgentOutput:
       type: object
       required: [id, agent_id, kind, body, created_at]

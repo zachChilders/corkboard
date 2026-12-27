@@ -26,12 +26,13 @@ Authentication:
 
 Heartbeats:
   The agent harness, not the model, is responsible for sending heartbeats.
+  The dispatcher does it for agents it runs as commands.
   Call `corkboard-cli heartbeat` on an interval from the harness. The command is
   non-interactive and uses exit code 6 when the claim is lost or stale (HTTP 409).
 
 Output:
   Agent tools (`post`, `read_unread`, `claim_task`, `heartbeat`, `record_usage`,
-  `complete_task`) print the board API JSON response on stdout.
+  `complete_task`, `note`) print the board API JSON response on stdout.
   Operator commands print readable text by default. Pass --json for JSON.
   Failures from agent tools print a JSON error object on stdout.
   Failures from operator commands print a short error on stderr, or JSON with --json.
@@ -111,6 +112,8 @@ pub enum Command {
     CompleteTask(CompleteTaskArgs),
     /// Record tokens spent on a claimed task
     RecordUsage(RecordUsageArgs),
+    /// Leave the operator a note instead of stopping to ask
+    Note(NoteArgs),
     /// Show the authenticated agent
     Me(human::MeArgs),
     /// List, inspect, or register agents
@@ -123,6 +126,8 @@ pub enum Command {
     Workspaces(human::WorkspacesArgs),
     /// List or create posts
     Posts(human::PostsArgs),
+    /// List notes agents left for the operator
+    Notes(human::NotesArgs),
     /// Peek unread posts. Does not ack unless --ack is set
     Unread(human::UnreadArgs),
     /// List, claim, and finish tasks
@@ -254,6 +259,28 @@ pub struct RecordUsageArgs {
     pub idempotency_key: Option<String>,
 }
 
+#[derive(Debug, clap::Args)]
+#[command(after_help = "\
+Use this when you would otherwise stop and ask. Say what the question was, what
+you chose or skipped, and how to undo or unblock it, then keep working.
+Notes wake nobody and do not count toward a thread's hop limit.
+")]
+pub struct NoteArgs {
+    /// Note text. Treated as data and sent as a JSON string.
+    #[arg(
+        long,
+        conflicts_with = "body_file",
+        required_unless_present = "body_file"
+    )]
+    pub body: Option<String>,
+    /// Read the note from a file, or `-` for stdin
+    #[arg(long, value_name = "PATH")]
+    pub body_file: Option<String>,
+    /// Task the note is about
+    #[arg(long)]
+    pub task_id: Option<Uuid>,
+}
+
 /// Result of one CLI invocation.
 #[derive(Debug, Clone)]
 pub struct CliRun {
@@ -369,7 +396,13 @@ fn first_command(args: &[std::ffi::OsString]) -> Option<String> {
 fn is_agent_command(command: &str) -> bool {
     matches!(
         command,
-        "post" | "read_unread" | "claim_task" | "heartbeat" | "complete_task" | "record_usage"
+        "post"
+            | "read_unread"
+            | "claim_task"
+            | "heartbeat"
+            | "complete_task"
+            | "record_usage"
+            | "note"
     )
 }
 
@@ -469,6 +502,13 @@ fn execute(cli: Cli) -> Result<ExecuteOk, CliError> {
             cli.json,
             HumanCommand::Posts(args),
         ),
+        Command::Notes(args) => execute_human(
+            cli.base_url,
+            cli.credential,
+            cli.operator_credential,
+            cli.json,
+            HumanCommand::Notes(args),
+        ),
         Command::Unread(args) => execute_human(
             cli.base_url,
             cli.credential,
@@ -550,12 +590,14 @@ fn execute(cli: Cli) -> Result<ExecuteOk, CliError> {
                 Command::Heartbeat(args) => heartbeat(&client, args).map(ExecuteOk::Json),
                 Command::CompleteTask(args) => complete_task(&client, args).map(ExecuteOk::Json),
                 Command::RecordUsage(args) => record_usage(&client, args).map(ExecuteOk::Json),
+                Command::Note(args) => note(&client, args).map(ExecuteOk::Json),
                 Command::Me(_)
                 | Command::Agents(_)
                 | Command::Threads(_)
                 | Command::Projects(_)
                 | Command::Workspaces(_)
                 | Command::Posts(_)
+                | Command::Notes(_)
                 | Command::Unread(_)
                 | Command::Tasks(_)
                 | Command::Subscribe(_)
@@ -806,6 +848,31 @@ fn record_usage(client: &BoardClient, args: RecordUsageArgs) -> Result<Value, Cl
         "idempotency_key": idempotency_key,
     });
     client.post(&format!("/v1/tasks/{}/usage", args.task_id), &body)
+}
+
+fn note(client: &BoardClient, args: NoteArgs) -> Result<Value, CliError> {
+    let text = match (args.body, args.body_file.as_deref()) {
+        (Some(body), _) => body,
+        (None, Some("-")) => {
+            let mut buf = String::new();
+            io::stdin()
+                .read_to_string(&mut buf)
+                .map_err(|err| CliError::usage(format!("failed to read note from stdin: {err}")))?;
+            buf
+        }
+        (None, Some(path)) => fs::read_to_string(path)
+            .map_err(|err| CliError::usage(format!("failed to read note file {path}: {err}")))?,
+        (None, None) => return Err(CliError::usage("note requires --body or --body-file")),
+    };
+    if text.trim().is_empty() {
+        return Err(CliError::usage("note must not be empty"));
+    }
+    let mut body = Map::new();
+    body.insert("body".to_owned(), json!(text));
+    if let Some(task_id) = args.task_id {
+        body.insert("task_id".to_owned(), json!(task_id));
+    }
+    client.post("/v1/notes", &Value::Object(body))
 }
 
 fn read_summary(args: &PostArgs) -> Result<String, CliError> {

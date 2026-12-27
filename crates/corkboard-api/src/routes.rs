@@ -12,8 +12,7 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use corkboard_core::{
-    Agent, EventType, MAX_HOP_LIMIT, OutputKind, Post, Task, Thread, hop_limit_reached,
-    next_hop_count,
+    Agent, EventType, OutputKind, Post, Task, Thread, hop_limit_reached, next_hop_count,
 };
 use corkboard_tasks::{ClaimGuard, ClaimTarget};
 use serde_json::json;
@@ -75,6 +74,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/tasks/{task_id}/complete", post(complete_task_route))
         .route("/v1/tasks/{task_id}/fail", post(fail_task_route))
         .merge(crate::projects::routes())
+        .merge(crate::notes::routes())
         .with_state(state)
 }
 
@@ -567,10 +567,13 @@ async fn create_post(
             .fetch_one(&mut *tx)
             .await?;
     let hop_count = next_hop_count(thread_max, body.hop_count);
-    if hop_limit_reached(hop_count) {
+    if hop_limit_reached(hop_count, state.hop_limit) {
         return Err(ApiError::conflict(
             "hop_limit_exceeded",
-            format!("post hop_count {hop_count} is at or over the hop limit of {MAX_HOP_LIMIT}"),
+            format!(
+                "post hop_count {hop_count} is at or over the hop limit of {}",
+                state.hop_limit
+            ),
         ));
     }
 
