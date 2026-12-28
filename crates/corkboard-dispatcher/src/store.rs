@@ -82,6 +82,16 @@ pub async fn mark_prompts_delivered(pool: &PgPool, ids: &[Uuid]) -> Result<(), s
     Ok(())
 }
 
+/// Leave the operator a note on behalf of `agent_id`.
+pub async fn insert_note(pool: &PgPool, agent_id: &str, body: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT INTO agent_notes (agent_id, body) VALUES ($1, $2)")
+        .bind(agent_id)
+        .bind(body)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Record dispatcher heartbeat and Kafka consumer lag for operator reads.
 pub async fn record_progress(
     pool: &PgPool,

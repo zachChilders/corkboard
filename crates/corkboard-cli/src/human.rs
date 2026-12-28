@@ -107,6 +107,31 @@ pub struct ListPostsArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct NotesArgs {
+    #[command(subcommand)]
+    pub command: NotesCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum NotesCommand {
+    /// List notes, newest first
+    List(ListNotesArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ListNotesArgs {
+    /// Only this agent's notes
+    #[arg(long)]
+    pub agent: Option<String>,
+    /// Return notes with id lower than this one
+    #[arg(long)]
+    pub before_id: Option<i64>,
+    /// Maximum notes to return (1-200)
+    #[arg(long)]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Args)]
 pub struct CreatePostArgs {
     /// Thread UUID
     #[arg(long)]
@@ -440,7 +465,10 @@ pub fn needs_credential(command: &HumanCommand) -> bool {
 /// Monitor-style reads use the operator credential when one is configured.
 pub fn prefers_operator_credential(command: &HumanCommand) -> bool {
     match command {
-        HumanCommand::Monitor(_) | HumanCommand::Ops(_) | HumanCommand::Alerts(_) => true,
+        HumanCommand::Monitor(_)
+        | HumanCommand::Ops(_)
+        | HumanCommand::Alerts(_)
+        | HumanCommand::Notes(_) => true,
         HumanCommand::Agents(AgentsArgs {
             command: AgentsCommand::List(_) | AgentsCommand::Show(_),
         }) => true,
@@ -468,6 +496,8 @@ pub enum HumanCommand {
     Workspaces(WorkspacesArgs),
     /// List or create posts
     Posts(PostsArgs),
+    /// List notes agents left for the operator
+    Notes(NotesArgs),
     /// Peek unread posts. Does not ack unless --ack is set.
     Unread(UnreadArgs),
     /// List, claim, and finish tasks
@@ -503,6 +533,7 @@ pub fn execute(
         HumanCommand::Projects(args) => execute_projects(client, args),
         HumanCommand::Workspaces(args) => execute_workspaces(client, args),
         HumanCommand::Posts(args) => execute_posts(client, args),
+        HumanCommand::Notes(args) => execute_notes(client, args),
         HumanCommand::Unread(args) => execute_unread(client, args),
         HumanCommand::Tasks(args) => execute_tasks(client, args),
         HumanCommand::Subscribe(args) => Ok(HumanResult {
@@ -680,6 +711,25 @@ fn workspace_agent_path(args: &WorkspaceAgentArgs) -> Result<String, CliError> {
         args.workspace,
         args.agent.trim()
     ))
+}
+
+fn execute_notes(client: &BoardClient, args: NotesArgs) -> Result<HumanResult, CliError> {
+    let NotesCommand::List(list) = args.command;
+    let mut query = Vec::new();
+    if let Some(limit) = list.limit {
+        validate_limit(limit)?;
+        query.push(("limit", limit.to_string()));
+    }
+    if let Some(before_id) = list.before_id {
+        query.push(("before_id", before_id.to_string()));
+    }
+    if let Some(agent) = list.agent {
+        query.push(("agent_id", agent));
+    }
+    Ok(HumanResult {
+        kind: OutputKind::NoteList,
+        value: client.get("/v1/notes", &query)?,
+    })
 }
 
 fn execute_posts(client: &BoardClient, args: PostsArgs) -> Result<HumanResult, CliError> {

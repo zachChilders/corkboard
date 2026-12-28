@@ -331,6 +331,7 @@ impl<W: WakeAdapter> Dispatcher<W> {
                 thread_ids,
                 event_ids: event_ids.clone(),
                 prompts: Vec::new(),
+                unfinished: Default::default(),
             };
             match self.deliver(&mut request).await {
                 Ok(()) => {
@@ -394,6 +395,7 @@ pub async fn run_from_env() -> Result<(), DispatchError> {
     let wake = crate::wake::wake_adapter_from_config(
         config.wake_webhooks.clone(),
         config.wake_commands.clone(),
+        config.run_policy,
         pool.clone(),
     )?;
     let mut consumer = crate::consumer::KafkaEventConsumer::connect(

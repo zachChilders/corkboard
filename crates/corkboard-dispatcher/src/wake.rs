@@ -16,12 +16,13 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 
+use corkboard_tasks::UnfinishedWork;
 use serde::Serialize;
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::command::CommandWakeAdapter;
-use crate::config::{AgentCommand, AgentWebhook};
+use crate::config::{AgentCommand, AgentWebhook, RunPolicy};
 use crate::error::DispatchError;
 
 /// One wakeup for a subscribed agent after a batch window.
@@ -36,6 +37,10 @@ pub struct WakeRequest {
     /// Operator prompts for this agent, oldest first. Omitted from JSON when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub prompts: Vec<String>,
+    /// Work the agent can claim or has yet to finish. Set for agents run as
+    /// commands, and omitted from JSON when there is none.
+    #[serde(skip_serializing_if = "UnfinishedWork::is_empty")]
+    pub unfinished: UnfinishedWork,
 }
 
 /// Starts a run for one agent. Production uses a command, webhook, or logger; tests record.
@@ -174,10 +179,11 @@ impl WakeAdapter for WebhookWakeAdapter {
 
 /// Route wakeups to configured commands and webhooks, or log when there are none.
 ///
-/// `pool` stores the transcripts of agents run as commands.
+/// `pool` stores the transcripts, claims, and notes of agents run as commands.
 pub fn wake_adapter_from_config(
     hooks: HashMap<String, AgentWebhook>,
     commands: HashMap<String, AgentCommand>,
+    policy: RunPolicy,
     pool: PgPool,
 ) -> Result<ConfiguredWakeAdapter, DispatchError> {
     if hooks.is_empty() && commands.is_empty() {
@@ -185,7 +191,9 @@ pub fn wake_adapter_from_config(
     } else {
         Ok(ConfiguredWakeAdapter::Routed {
             webhook: WebhookWakeAdapter::new(hooks)?,
-            command: CommandWakeAdapter::new(commands).with_transcripts(pool),
+            command: CommandWakeAdapter::new(commands)
+                .with_policy(policy)
+                .with_pool(pool),
         })
     }
 }

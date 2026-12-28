@@ -22,6 +22,7 @@ mod store;
 use corkboard_core::{
     ClaimVersion, DEFAULT_LEASE_SECS, MAX_CLAIM_ATTEMPTS, Task, TaskId, ThreadId,
 };
+use serde::Serialize;
 use serde_json::Value;
 use sqlx::PgPool;
 
@@ -96,6 +97,44 @@ pub async fn heartbeat(
     lease_seconds: Option<i64>,
 ) -> Result<Task, TaskError> {
     store::heartbeat(pool, agent_id, guard, lease_seconds).await
+}
+
+/// Extend every claim `agent_id` holds to at least the default lease from now.
+///
+/// For a harness that knows the agent is still running but not which tasks it
+/// claimed. Longer leases are left alone. Unlike [`heartbeat`], this writes no
+/// outbox row. Returns the number of claims held.
+pub async fn renew_claims(pool: &PgPool, agent_id: &str) -> Result<u64, TaskError> {
+    store::renew_claims(pool, agent_id).await
+}
+
+/// A claim an agent still holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
+pub struct HeldClaim {
+    pub task_id: TaskId,
+    /// Needed to complete or fail the task.
+    pub claim_version: ClaimVersion,
+}
+
+/// Work left for one agent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct UnfinishedWork {
+    /// Open tasks on threads the agent is granted, oldest first.
+    pub open: Vec<TaskId>,
+    /// Tasks the agent has claimed and not finished.
+    pub claimed: Vec<HeldClaim>,
+}
+
+impl UnfinishedWork {
+    /// True when the agent has nothing to claim or finish.
+    pub fn is_empty(&self) -> bool {
+        self.open.is_empty() && self.claimed.is_empty()
+    }
+}
+
+/// Tasks `agent_id` could claim or has yet to finish.
+pub async fn unfinished_work(pool: &PgPool, agent_id: &str) -> Result<UnfinishedWork, TaskError> {
+    store::unfinished_work(pool, agent_id).await
 }
 
 /// Record tokens spent on a claimed task.

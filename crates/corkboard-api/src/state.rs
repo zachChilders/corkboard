@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 
+use corkboard_core::MAX_HOP_LIMIT;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -20,6 +21,8 @@ use crate::ops::OpsThresholds;
 pub struct AppState {
     pub pool: PgPool,
     pub ops_thresholds: OpsThresholds,
+    /// Hop count at which a thread stops accepting posts.
+    pub hop_limit: i32,
     operator_credential_hash: Option<String>,
 }
 
@@ -39,6 +42,7 @@ impl AppState {
             pool,
             operator_credential_hash: None,
             ops_thresholds: OpsThresholds::default(),
+            hop_limit: MAX_HOP_LIMIT,
         }
     }
 
@@ -53,6 +57,7 @@ impl AppState {
                 Some(hash_credential(trimmed))
             },
             ops_thresholds: OpsThresholds::default(),
+            hop_limit: MAX_HOP_LIMIT,
         }
     }
 
@@ -67,6 +72,12 @@ impl AppState {
     /// Replace the default operator alert thresholds.
     pub fn with_ops_thresholds(mut self, ops_thresholds: OpsThresholds) -> Self {
         self.ops_thresholds = ops_thresholds;
+        self
+    }
+
+    /// Replace the default hop limit.
+    pub fn with_hop_limit(mut self, hop_limit: i32) -> Self {
+        self.hop_limit = hop_limit;
         self
     }
 

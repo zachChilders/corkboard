@@ -770,3 +770,24 @@ fn rejects_invalid_limit_without_calling_api() {
     let (code, stdout, stderr) = run_cli("http://127.0.0.1:1", &["read_unread", "--limit", "0"]);
     assert_eq!(code, EXIT_USAGE, "stderr={stderr} stdout={stdout}");
 }
+
+#[test]
+fn note_sends_body_and_task() {
+    let api = MockApi::start(|request| {
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, "/v1/notes");
+        MockResponse {
+            status: 201,
+            body: json!({ "id": 1 }),
+        }
+    });
+
+    let (code, stdout, stderr) = run_cli(
+        &api.base_url,
+        &["note", "--body", "Picked UTC", "--task-id", TASK_ID],
+    );
+    assert_eq!(code, EXIT_OK, "stderr={stderr} stdout={stdout}");
+    let body: Value = serde_json::from_str(&api.last_request().body).expect("note body");
+    assert_eq!(body, json!({ "body": "Picked UTC", "task_id": TASK_ID }));
+    assert_bearer(&api.last_request());
+}

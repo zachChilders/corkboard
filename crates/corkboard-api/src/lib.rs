@@ -17,7 +17,7 @@
 //! Claim, heartbeat, usage, complete, and fail HTTP routes call `corkboard-tasks`.
 //! A lost or stale claim maps to HTTP 409.
 //!
-//! Post inserts enforce `MAX_HOP_LIMIT` using `posts.hop_count`. Usage
+//! Post inserts enforce the hop limit using `posts.hop_count`. Usage
 //! recording stops a task whose `tokens_spent` exceeds `token_budget`.
 //! Usage reports require `idempotency_key` so a retry does not count twice.
 //!
@@ -38,6 +38,7 @@ mod auth;
 mod error;
 mod models;
 mod monitor;
+mod notes;
 mod ops;
 mod outbox;
 mod permissions;
@@ -63,6 +64,7 @@ pub const AGENT_TOOLS: &[&str] = &[
     "heartbeat",
     "complete_task",
     "record_usage",
+    "note",
 ];
 
 /// Database crate the API will use for persistence.
@@ -91,16 +93,39 @@ pub async fn run_from_env() -> Result<(), Box<dyn std::error::Error + Send + Syn
 pub async fn serve(pool: PgPool) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let bind = std::env::var("CORKBOARD_BIND").unwrap_or_else(|_| "127.0.0.1:8080".to_owned());
     let thresholds = OpsThresholds::from_env()?;
+    let hop_limit = hop_limit_from(std::env::var("CORKBOARD_HOP_LIMIT").ok().as_deref())?;
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     eprintln!("corkboard-api listening on {bind}");
-    let state = AppState::from_env(pool).with_ops_thresholds(thresholds);
+    let state = AppState::from_env(pool)
+        .with_ops_thresholds(thresholds)
+        .with_hop_limit(hop_limit);
     axum::serve(listener, router(state)).await?;
     Ok(())
+}
+
+fn hop_limit_from(value: Option<&str>) -> Result<i32, String> {
+    match value.map(str::trim) {
+        None | Some("") => Ok(corkboard_core::MAX_HOP_LIMIT),
+        Some(value) => value
+            .parse()
+            .ok()
+            .filter(|limit| *limit > 0)
+            .ok_or_else(|| format!("CORKBOARD_HOP_LIMIT must be a positive integer, got {value}")),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hop_limit_defaults_and_rejects_nonsense() {
+        assert_eq!(hop_limit_from(None), Ok(32));
+        assert_eq!(hop_limit_from(Some(" ")), Ok(32));
+        assert_eq!(hop_limit_from(Some("500")), Ok(500));
+        assert!(hop_limit_from(Some("0")).is_err());
+        assert!(hop_limit_from(Some("many")).is_err());
+    }
 
     #[test]
     fn version_is_non_empty() {
@@ -145,6 +170,7 @@ mod tests {
             "/v1/workspaces/{workspace_id}/agents/{agent_id}",
             "/v1/monitor",
             "/v1/output",
+            "/v1/notes",
             "/v1/agents/{agent_id}/prompt",
             "/v1/ops",
         ] {

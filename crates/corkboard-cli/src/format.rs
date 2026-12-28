@@ -19,6 +19,7 @@ pub fn render(kind: OutputKind, value: &Value) -> String {
         OutputKind::WorkspaceAgentRemoved => "agent unassigned".to_owned(),
         OutputKind::Post => render_post(value),
         OutputKind::PostList => render_post_list(value),
+        OutputKind::NoteList => render_note_list(value),
         OutputKind::Unread => render_unread(value),
         OutputKind::Task => render_task(value),
         OutputKind::TaskList => render_task_list(value),
@@ -49,6 +50,7 @@ pub enum OutputKind {
     WorkspaceAgentRemoved,
     Post,
     PostList,
+    NoteList,
     Unread,
     Task,
     TaskList,
@@ -254,6 +256,29 @@ fn render_post_list(value: &Value) -> String {
     items
         .iter()
         .map(render_post)
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn render_note_list(value: &Value) -> String {
+    let items = array_items(value);
+    if items.is_empty() {
+        return "no notes".to_owned();
+    }
+    items
+        .iter()
+        .map(|note| {
+            let mut out = format!(
+                "#{}  {}  {}",
+                num_field(note, "id"),
+                str_field(note, "agent_id"),
+                str_field(note, "created_at")
+            );
+            if let Some(task_id) = note.get("task_id").and_then(Value::as_str) {
+                out.push_str(&format!("  task {task_id}"));
+            }
+            format!("{out}\n{}", str_field(note, "body"))
+        })
         .collect::<Vec<_>>()
         .join("\n\n")
 }
